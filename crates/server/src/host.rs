@@ -4339,6 +4339,7 @@ impl Server {
         if bot.is_some() && resume.is_none() {
             return Err("the bot conversation file is unavailable".into());
         }
+        let started = Instant::now();
         eprintln!("session {id}: waking");
         let spawned = match bot {
             Some(bot_id) => {
@@ -4369,7 +4370,7 @@ impl Server {
             return Err(why.into());
         }
         self.watch(id, trial);
-        eprintln!("session {id}: woken");
+        say_when_woken(id, &process, started);
         Ok(())
     }
 
@@ -4507,6 +4508,7 @@ impl Server {
                 process: Arc::downgrade(process),
                 agent,
                 quiet: Cell::new(quiet),
+                waited: None,
                 server: Arc::downgrade(self),
             };
             let server = self.clone();
@@ -5920,11 +5922,57 @@ impl Server {
         session: String,
         history_paging: bool,
     ) -> Result<(), Refusal> {
+        // From here to the snapshot is what a client waited for an agent that
+        // was not there yet.
+        let asked = Instant::now();
         // One that was only being tried ended: another one is about to start.
-        while !self.attach_now(number, &session, history_paging)? {
+        while !self.attach_now(number, &session, history_paging, asked)? {
             std::thread::sleep(WAIT_STEP);
         }
         Ok(())
+    }
+
+    /// Take `gate`, the session's wake lock, and read whether its agent is
+    /// answering for an attach that asked at `asked`: an attach that reached
+    /// one that was not answering yet says how long it waited, and one an
+    /// awake agent answers at once says nothing. Attached, the session is no
+    /// longer only held.
+    fn begin_attach<'a>(
+        &self,
+        gate: &'a Mutex<()>,
+        number: u64,
+        session: &str,
+        asked: Instant,
+    ) -> Attaching<'a> {
+        // The gate first: a hibernate or wake that held it when this attach
+        // arrived has finished, so the state read here is the one this attach
+        // acts on.
+        let gate = gate.lock().unwrap();
+        // Its agent was not answering when the client came — asleep, or
+        // started and silent so far: the client waits for it, and the
+        // snapshot says how long that was. One an awake agent answers at once
+        // says nothing.
+        let waited = {
+            let mut state = self.state.lock().unwrap();
+            // Attached, it is no longer only held.
+            if let Some(client) = state.client(number) {
+                client.held.remove(session);
+            }
+            state
+                .session(session)
+                .is_some_and(|session| {
+                    session.waking.is_some()
+                        || session
+                            .process
+                            .as_ref()
+                            .is_none_or(|process| process.first_record().is_none())
+                })
+                .then_some(asked)
+        };
+        Attaching {
+            _gate: gate,
+            waited,
+        }
     }
 
     /// The same, or false while there is no agent to attach to.
@@ -5933,15 +5981,14 @@ impl Server {
         number: u64,
         session: &str,
         history_paging: bool,
+        asked: Instant,
     ) -> Result<bool, Refusal> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(session)?;
-        let _attaching = gate.lock().unwrap();
-        // Attached, it is no longer only held.
-        if let Some(client) = self.state.lock().unwrap().client(number) {
-            client.held.remove(session);
-        }
+        let attaching = self.begin_attach(&gate, number, session, asked);
+        let waited = attaching.waited;
+        let _attaching = attaching;
         self.wake_locked(number, session, None)?;
         let mut state = self.state.lock().unwrap();
         let change = state.session(session).and_then(|s| s.change.as_ref());
@@ -5991,6 +6038,7 @@ impl Server {
             process: Arc::downgrade(&process),
             agent,
             quiet: Cell::new(false),
+            waited,
             server: Arc::downgrade(self),
         };
         client.attached.push(Attachment {
@@ -6093,6 +6141,37 @@ impl Server {
     }
 }
 
+/// How long the wake of session `id` took, once its agent is up: from
+/// `started`, before it was spawned, to the first record it writes, which is
+/// when it answers. One that ends before writing one says nothing more: its
+/// exit is said already.
+fn say_when_woken(id: &str, process: &Arc<PiProcess>, started: Instant) {
+    let (id, process) = (id.to_string(), process.clone());
+    let said = id.clone();
+    let spawned = std::thread::Builder::new()
+        .name("woken".into())
+        .spawn(move || {
+            // Its own clock, not this thread's: the time is when the record
+            // came, whenever this notices it.
+            let first = loop {
+                if let Some(first) = process.first_record() {
+                    break first;
+                }
+                if process.ended() {
+                    return;
+                }
+                std::thread::sleep(WAIT_STEP);
+            };
+            eprintln!(
+                "session {id}: woken in {} ms",
+                first.saturating_duration_since(started).as_millis()
+            );
+        });
+    if let Err(error) = spawned {
+        eprintln!("session {said}: could not time its wake: {error}");
+    }
+}
+
 /// `cwd` as typed, `~` expanded, if it is a folder.
 pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
     wire::resolve_folder(cwd, paths::home().as_deref())
@@ -6192,6 +6271,13 @@ fn answer_fits(session: &Session, id: &str, answer: &UiAnswer) -> Result<usize, 
     Ok(index)
 }
 
+/// A session's wake gate, held while an attach is made, and whether that
+/// attach reached an agent that was not answering yet.
+struct Attaching<'a> {
+    _gate: MutexGuard<'a, ()>,
+    waited: Option<Instant>,
+}
+
 /// Moves one session's records to one client, on a thread of its own.
 struct Forwarder {
     session: String,
@@ -6208,6 +6294,10 @@ struct Forwarder {
     /// It takes the place of another one and hasn't answered anything yet:
     /// its client isn't told that it starts.
     quiet: Cell<bool>,
+    /// The attach request, when the agent it reached was not answering yet:
+    /// its snapshot says how long the client waited for it. None for one an
+    /// awake agent answers, and for the fresh snapshot of a wake.
+    waited: Option<Instant>,
     server: Weak<Server>,
 }
 
@@ -6240,6 +6330,19 @@ impl Forwarder {
             self.quiet.set(false);
         }
         self.quiet.get() && record["method"] == "notify" && record["notifyType"] != "error"
+    }
+
+    /// Say how long an attach that reached an agent not answering yet waited,
+    /// before its snapshot goes out: the line is in the log by the time the
+    /// client has the snapshot.
+    fn say_waited(&self) {
+        if let Some(asked) = self.waited {
+            eprintln!(
+                "session {}: snapshot in {} ms",
+                self.session,
+                asked.elapsed().as_millis()
+            );
+        }
     }
 
     /// Records before the `get_messages` answer are in it, except the
@@ -6331,9 +6434,12 @@ impl Forwarder {
                             // failure from a complete, unpaged conversation.
                             Err(_) => snapshot["historyError"] = json!("paging_unavailable"),
                         }
+                        self.say_waited();
                         self.send(snapshot, true)?;
                     } else {
-                        self.deliver(&self.with_earlier(snapshot))?;
+                        let snapshot = self.with_earlier(snapshot);
+                        self.say_waited();
+                        self.deliver(&snapshot)?;
                     }
                     if let Some(notice) = self.notice() {
                         self.forward(notice)?;
@@ -7571,6 +7677,137 @@ mod tests {
         drop(incoming);
         flood.join().unwrap();
         assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+    }
+
+    /// An attach reads the session state only once it holds its wake gate:
+    /// another thread may have put the agent to sleep while this attach
+    /// waited for the gate, and the snapshot it takes after waking a fresh
+    /// agent still says how long the attach waited.
+    #[test]
+    fn an_attach_reads_its_state_under_the_wake_gate() {
+        #[cfg(unix)]
+        let server = test_server("attach-gate-waited", None);
+        #[cfg(not(unix))]
+        let server = test_server("attach-gate-waited");
+        server.restore_hibernated(
+            &Saved {
+                id: "work".into(),
+                title: "work".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                agent: None,
+                bot_id: None,
+                hibernated: true,
+                asleep_since: None,
+                permissions: Permissions::default(),
+                profile: None,
+                interrupted: false,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let exe = std::env::current_exe().unwrap();
+        let spec = LaunchSpec {
+            program: exe.clone(),
+            args: vec!["--exact".into(), "host::tests::no_such_test".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher: exe,
+            bundled: None,
+        };
+        let (process, _incoming) = PiProcess::spawn(&spec).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process.first_record().is_none() {
+            assert!(Instant::now() < deadline, "the agent wrote nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server
+            .state
+            .lock()
+            .unwrap()
+            .session("work")
+            .unwrap()
+            .process = Some(process.clone());
+
+        let gate = server.wake_gate("work").unwrap();
+        let held = gate.lock().unwrap();
+        let asked = Instant::now();
+        let waiting = {
+            let server = server.clone();
+            let gate = gate.clone();
+            std::thread::spawn(move || server.begin_attach(&gate, 0, "work", asked).waited)
+        };
+        // Let the attach reach the gate, then sleep the session while the
+        // gate is still held.
+        std::thread::sleep(Duration::from_millis(100));
+        server
+            .state
+            .lock()
+            .unwrap()
+            .session("work")
+            .unwrap()
+            .process = None;
+        drop(held);
+        let waited = waiting.join().unwrap();
+        assert!(
+            waited.is_some(),
+            "an attach that waited for the gate to a sleeping session says how long it waited"
+        );
+        drop(process);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
+    }
+
+    /// The snapshot of an attach that waited is timed before it is handed to
+    /// the connection, so the log line is there even when delivery is tried
+    /// after the attachment is gone.
+    #[test]
+    fn a_snapshot_timing_is_written_before_delivery_is_tried() {
+        const TEST: &str = "host::tests::a_snapshot_timing_is_written_before_delivery_is_tried";
+        const VAR: &str = "GSS_TEST_SNAPSHOT_TIMING_CHILD";
+        if std::env::var_os(VAR).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(VAR, "1")
+                .stdout(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "the child failed: {log}");
+            assert!(
+                log.contains("session timing: snapshot in "),
+                "no timing before delivery: {log}"
+            );
+            return;
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        let connection = Arc::new(Connection::plain(Stream::Tcp(served), "test".into()).unwrap());
+        let (send, records) = async_channel::unbounded();
+        send.try_send(json!({"type":"response","id":"m1","success":true,"data":{"messages":[]}}))
+            .unwrap();
+        send.try_send(json!({"type":"response","id":"s1","success":true,"data":{}}))
+            .unwrap();
+        let gate = Gate::default();
+        gate.close();
+        let forwarder = Forwarder {
+            session: "timing".into(),
+            tag: 1,
+            connection,
+            records: Arc::new(records),
+            pending: Pending::default(),
+            paging: None,
+            gate,
+            process: Weak::new(),
+            agent: None,
+            quiet: Cell::new(false),
+            waited: Some(Instant::now()),
+            server: Weak::new(),
+        };
+        let end = forwarder.join("m1", "s1", 1);
+        assert!(matches!(end, Err(End::Detached)));
+        drop(peer);
     }
 
     #[cfg(unix)]

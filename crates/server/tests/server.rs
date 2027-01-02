@@ -15425,6 +15425,163 @@ fn every_client_of_a_woken_session_shows_the_prompt_and_its_answer_once() {
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
+/// A wake says how long it took once its agent writes its first record, and
+/// the snapshot of an attach that waited for an agent that was not there yet
+/// says how long that took too; an agent that is awake answers at once and
+/// nothing is said (#2111).
+#[test]
+fn a_wake_and_the_snapshot_that_waited_for_it_say_how_long_they_took() {
+    let scratch = Scratch::new("wake-timing");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let log =
+        || std::fs::read_to_string(state_dir(&scratch).join("server.log")).unwrap_or_default();
+    // Just started, its agent has written nothing yet: this first attach
+    // waits for it, and may say so.
+    attach_for_sweep(&client, &session);
+    let started = log().matches("snapshot in ").count();
+    // Awake and answering: another client's snapshot is served at once, and
+    // neither wait is told.
+    attach_for_sweep(&scratch.client(), &session);
+    let said = log();
+    assert_eq!(said.matches("snapshot in ").count(), started, "{said}");
+    assert!(!said.contains("woken in "), "{said}");
+
+    // Asleep: another client's attach wakes it, and waits for it.
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    let phone = scratch.client();
+    attach_for_sweep(&phone, &session);
+    // The time each took, once the lines reach the log.
+    let took = |what: &str| -> Option<u128> {
+        let head = format!("session {session}: {what} in ");
+        // The latest: the first attach may have said one already.
+        log().lines().rev().find_map(|line| {
+            line.strip_prefix(&head)?
+                .strip_suffix(" ms")?
+                .parse::<u128>()
+                .ok()
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (woken, snapshot) = loop {
+        let snapshots = log()
+            .matches(&format!("session {session}: snapshot in "))
+            .count();
+        if let (Some(woken), Some(snapshot), true) =
+            (took("woken"), took("snapshot"), snapshots > started)
+        {
+            break (woken, snapshot);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no timings: {}",
+            log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The attach was asked for before the wake began, and its snapshot went
+    // out once the agent was up: it waited the longer.
+    assert!(
+        snapshot >= woken,
+        "woken in {woken} ms, snapshot in {snapshot} ms"
+    );
+    // Once per attach: nothing of the attach to the agent that was awake.
+    assert_eq!(
+        log()
+            .matches(&format!("session {session}: snapshot in "))
+            .count(),
+        started + 1,
+        "{said}"
+    );
+}
+
+/// An attach that arrives while a hibernate holds the session's wake gate
+/// waits for it, then wakes the agent that sleep stopped. Its snapshot is
+/// timed from the attach request even though the session was still awake
+/// when the request arrived (#2130).
+#[test]
+fn an_attach_that_waited_for_a_hibernate_times_the_snapshot_of_its_wake() {
+    let scratch = Scratch::new("hibattach-timing");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    let log =
+        || std::fs::read_to_string(state_dir(&scratch).join("server.log")).unwrap_or_default();
+    let timings = || {
+        log()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix(&format!("session {session}: snapshot in "))?
+                    .strip_suffix(" ms")?
+                    .parse::<u128>()
+                    .ok()
+            })
+            .collect::<Vec<_>>()
+    };
+    // The agent just started may have answered before the first attach, so
+    // that one timed nothing: whatever it said is the baseline.
+    let before = timings().len();
+    // Its next `get_state` is answered two seconds later, so the hibernate
+    // holds the wake gate while this attach arrives.
+    client
+        .send(&relay::request(
+            &session,
+            "s1",
+            json!({"type": "slow-state"}),
+        ))
+        .unwrap();
+    assert_eq!(next(&client, "response")["id"], "s1");
+    quiet();
+    client.send(&relay::hibernate(&session)).unwrap();
+    let reading = state_dir(&scratch).join("slow-state-read");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !reading.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the hibernate never read its conversation file"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The hibernate's read keeps its delay; the wake the attach starts gets
+    // none of its own, so only the wait on the hibernate can satisfy the bound.
+    std::fs::remove_file(state_dir(&scratch).join("slow-state")).unwrap();
+    let attaching = scratch.client();
+    attaching.send(&relay::attach(&session)).unwrap();
+    // The hibernate completes: the attach wakes a fresh agent and gets its
+    // snapshot, timed from when it asked.
+    let snapshot = next(&attaching, "snapshot");
+    assert_eq!(snapshot["session"], session.as_str());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let times = timings();
+        if times.len() > before {
+            let waited = times.last().copied().unwrap();
+            assert!(
+                waited >= 1000,
+                "the snapshot was timed from the wake, not the attach: {waited} ms"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the attach that waited for the hibernate was not timed: {}",
+            log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// An agent slow to start still gives its snapshot: the wait for it counts
 /// from the agent's first record, not from the wake (#1173).
 #[test]
