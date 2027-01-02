@@ -382,6 +382,9 @@ impl Told {
     /// linked machines call it.
     pub fn listed(&self, running: bool, idle: bool, awake: bool) -> Map<String, Value> {
         let mut listed = Map::new();
+        // Told whether or not it works, so a list knows a plan it cleared from
+        // one a server without plans leaves out.
+        listed.insert("planRev".into(), json!(self.rev));
         if let Some(phase) = self.phase().filter(|_| running) {
             listed.insert("phase".into(), json!(phase));
         }
@@ -796,6 +799,31 @@ mod tests {
             told.listed(true, false, true)["todo"]["now"],
             json!("Again")
         );
+    }
+
+    #[test]
+    fn the_list_says_the_plan_revision_whether_or_not_it_works_and_after_a_clear() {
+        let mut told = Told::default();
+        assert_eq!(told.listed(true, false, true)["planRev"], json!(0));
+        told.note(&tool_todo("Tool"));
+        assert_eq!(told.listed(true, false, true)["planRev"], json!(1));
+        assert_eq!(told.listed(true, false, true)["todo"]["rev"], json!(1));
+        let resting = told.listed(false, false, true);
+        assert!(resting.get("todo").is_none());
+        assert_eq!(resting["planRev"], json!(1));
+        told.note(&feed_snapshot(
+            1,
+            json!({"todo": {"items": [],
+                "progress": {"done": 0, "total": 0, "open": 0}, "current": null,
+                "truncated": false}}),
+        ));
+        let cleared = told.listed(true, false, true);
+        assert_eq!(cleared["planRev"], json!(2), "a cleared plan has its own revision");
+        assert!(cleared.get("todo").is_none());
+        assert!(told.details(false, None).get("todo").is_none());
+        told.note(&tool_todo("Again"));
+        assert!(told.listed(true, false, true).get("todo").is_none());
+        assert_eq!(told.listed(true, false, true)["planRev"], json!(2));
     }
 
     #[test]

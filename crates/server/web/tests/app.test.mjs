@@ -11132,6 +11132,98 @@ test('without a feed to-do the conversation keeps the transcript’s plan and re
   assert.equal(reads, 0);
 });
 
+test('a plan the feed cleared stays cleared instead of falling back to the transcript', async (t) => {
+  const reads = [];
+  const session = { id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000,
+    planRev: 7, todo: { done: 1, doing: 0, blocked: 0, total: 1, rev: 7, now: 'Feed build' } };
+  const env = page(t, [studio([session])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      reads.push(path);
+      return answer(session.todo ? { todo: [{ title: 'Feed build', status: 'in_progress' }, { title: 'Feed map', status: 'done' }] } : {});
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+      { title: 'Stale tool task', status: 'in_progress' }] } } },
+  ], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const pill = () => classed(env.root, 'todo-pill')[0];
+  assert.equal(reads.length, 1);
+  assert.equal(pill().hidden, false);
+  assert.match(textOf(pill()), /Feed build/);
+  assert.doesNotMatch(textOf(pill()), /Stale tool task/);
+  session.todo = undefined;
+  session.planRev = 8;
+  view.machines();
+  await settled();
+  assert.equal(reads.length, 2, 'the cleared plan is read again');
+  assert.equal(pill().hidden, true, 'a cleared plan shows no pill');
+  assert.doesNotMatch(textOf(pill()), /Stale tool task/);
+});
+
+test('a resting session still shows the plan its feed reported', async (t) => {
+  const reads = [];
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Plan', cwd: '/w', since: Date.now() - 1000, planRev: 4 }])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      reads.push(path);
+      return answer({ todo: [{ title: 'Feed build', status: 'in_progress' }, { title: 'Feed map', status: 'done' }] });
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+      { title: 'Stale tool task', status: 'in_progress' }] } } },
+  ], state: { isStreaming: true }, questions: [] });
+  await settled();
+  assert.equal(reads.length, 1, 'a session at rest reads its plan too');
+  const pill = classed(env.root, 'todo-pill')[0];
+  assert.equal(pill.hidden, false);
+  assert.match(textOf(pill), /1\/2/);
+  assert.match(textOf(pill), /Feed build/);
+  assert.doesNotMatch(textOf(pill), /Stale tool task/);
+});
+
+test('a phase the list cleared is not taken from the cached plan details', async (t) => {
+  const session = { id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000,
+    planRev: 7, todo: { done: 0, doing: 1, blocked: 0, total: 1, rev: 7, now: 'Feed build' },
+    phase: 'checking', phaseLabel: 'checking…' };
+  const env = page(t, [studio([session])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      return answer({ todo: [{ title: 'Feed build', status: 'in_progress' }], phase: 'checking', phaseLabel: 'checking…' });
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+      { title: 'Stale tool task', status: 'in_progress' }] } } },
+  ], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const pill = () => classed(env.root, 'todo-pill')[0];
+  assert.match(textOf(pill()), /Checking…/);
+  session.phase = undefined;
+  session.phaseLabel = undefined;
+  view.machines();
+  await settled();
+  assert.doesNotMatch(textOf(pill()), /Checking/);
+  assert.equal(classed(pill(), 'ph').length, 0, 'the pill keeps no phase the list cleared');
+  const strip = classed(env.root, 'strip')[0];
+  assert.equal(classed(strip, 'ph')[0].hidden, true);
+  assert.equal(textOf(strip).includes('Checking'), false);
+});
+
 test('a session without a phase leaves the Plan pill and the working strip without phase text', async (t) => {
   const cases = {
     missing: {},

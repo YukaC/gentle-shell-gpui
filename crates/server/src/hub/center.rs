@@ -76,6 +76,8 @@ pub struct Listed {
     next_model: Option<String>,
     phase: Option<String>,
     phase_label: Option<String>,
+    /// The revision of its plan, told whether or not it works.
+    plan_rev: Option<u64>,
 }
 
 impl Listed {
@@ -94,6 +96,9 @@ impl Listed {
         }
         if let Some(label) = self.phase_label.as_ref().filter(|_| at_work) {
             entry["phaseLabel"] = json!(label);
+        }
+        if let Some(rev) = self.plan_rev {
+            entry["planRev"] = json!(rev);
         }
         // Asleep, its agent isn't there to have any.
         let asleep = entry["hibernated"] == true;
@@ -125,6 +130,7 @@ pub fn listed(message: &Value) -> HashMap<String, Listed> {
                     .map(str::to_string),
                 phase: details::said(&entry["phase"], details::PHASE_LETTERS),
                 phase_label: details::said(&entry["phaseLabel"], details::PHASE_LABEL_LETTERS),
+                plan_rev: entry["planRev"].as_u64(),
             };
             Some((entry["id"].as_str()?.to_string(), listed))
         })

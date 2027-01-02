@@ -5713,17 +5713,29 @@ export function conversation(machineId, sessionId) {
   // or visible refresh, then backing off so records streaming in can't hammer it.
   let feedPlanFailed = null;
   const FEED_PLAN_BACKOFF = 1000;
-  function readFeedPlan(refreshed = false) {
+  // A server that tells a plan's revision does so whether or not the session
+  // works, and owns the plan: one it cleared is none, not the transcript's.
+  // One that doesn't only lists a summary while the session works.
+  const planRev = () => {
+    const rev = meta().session?.planRev;
+    return typeof rev === 'number' ? rev : null;
+  };
+  const planWant = () => {
+    const rev = planRev();
+    if (rev != null) return JSON.stringify([machineId, sessionId, rev]);
     const summary = meta().session?.todo;
-    if (!summary || typeof summary !== 'object') {
+    return summary && typeof summary === 'object' ? JSON.stringify([machineId, sessionId, summary.rev, summary]) : null;
+  };
+  function readFeedPlan(refreshed = false) {
+    const want = planWant();
+    if (!want) {
       feedPlan = null;
       feedPlanFailed = null;
       return;
     }
-    const want = JSON.stringify([machineId, sessionId, summary.rev, summary]);
     if (feedPlan?.want === want) return;
     if (!refreshed && feedPlanFailed?.want === want && Date.now() < feedPlanFailed.until) return;
-    feedPlan = { want, data: null };
+    feedPlan = { want, data: feedPlan?.data ?? null };
     request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`)
       .then((data) => {
         if (left || feedPlan?.want !== want) return;
@@ -5733,7 +5745,7 @@ export function conversation(machineId, sessionId) {
       }, () => {
         if (left || feedPlan?.want !== want) return;
         const tries = feedPlanFailed?.want === want ? feedPlanFailed.tries + 1 : 1;
-        feedPlan = null;
+        feedPlan = { want: null, data: feedPlan.data };
         feedPlanFailed = { want, tries, until: tries === 1 ? 0 : Date.now() + FEED_PLAN_BACKOFF * 2 ** (tries - 2) };
       });
   }
@@ -5749,12 +5761,13 @@ export function conversation(machineId, sessionId) {
     refill(planSheet.sheet.body, planList(tasks || []));
   }
   const planTasks = () => {
+    if (planRev() != null) return Array.isArray(feedPlan?.data?.todo) ? feedPlan.data.todo : [];
     const data = meta().session?.todo ? feedPlan?.data : null;
     return Array.isArray(data?.todo) ? data.todo : c.todo;
   };
   const phaseNow = () => {
     const session = meta().session;
-    const data = feedPlan?.data;
+    const data = planRev() != null ? null : feedPlan?.data;
     return phaseText(session?.phase || data?.phase, session?.phaseLabel || data?.phaseLabel);
   };
 
