@@ -331,10 +331,12 @@ pub fn slash_menu_matches(
     let Some(query) = slash_query_at(text, cursor) else {
         return Vec::new();
     };
-    let whole = query.start == 0 && query.end == text.len();
+    // Other commands are offered only at the start of the draft
+    // (docs/features.md), whatever follows the query.
+    let at_start = query.start == 0;
     let rows = commands
         .into_iter()
-        .filter(|command| whole || command.name.starts_with("skill:"))
+        .filter(|command| at_start || command.name.starts_with("skill:"))
         .collect();
     slash_matches(rows, &text[query.start + 1..query.end])
 }
@@ -442,6 +444,29 @@ mod tests {
         assert_eq!(at_end(&commands, "/"), ["skill:a", "compact", "model"]);
         assert!(at_end(&commands, "summarize").is_empty());
         assert!(slash_menu_matches(commands, "/comp and more", 13).is_empty());
+    }
+
+    /// S3: at the very start of the draft every command is offered, whether
+    /// or not the draft ends with the query (docs/features.md: other commands
+    /// are offered only at the start).
+    #[test]
+    fn a_query_at_the_start_of_the_draft_offers_every_command() {
+        let commands = vec![
+            pi("skill:a", false),
+            pi("compact", false),
+            pi("model", false),
+        ];
+        assert_eq!(
+            names(slash_menu_matches(commands.clone(), "/comp and more", 5)),
+            ["compact"]
+        );
+        assert_eq!(
+            names(slash_menu_matches(commands.clone(), "/ and more", 1)),
+            ["skill:a", "compact", "model"]
+        );
+        // Past the query, or after other text, only skills are offered.
+        assert!(slash_menu_matches(commands.clone(), "/comp and more", 13).is_empty());
+        assert!(at_end(&commands, "summarize /compact").is_empty());
     }
 
     #[test]

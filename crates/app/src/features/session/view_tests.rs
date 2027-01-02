@@ -7090,14 +7090,20 @@ fn a_second_skill_completes_after_text_without_touching_the_first(cx: &mut TestA
 fn a_skill_completes_at_the_caret_between_existing_text(cx: &mut TestAppContext) {
     let (tab, cx) = slash_tab(&["skill:architecture-docs", "skill:code-review"], cx);
     type_in_composer(&tab.view, cx, "Review /sk this");
-    let caret = "Review /sk".len() as u32;
-    tab.view.update_in(cx, |view, window, cx| {
-        view.composer.update(cx, |state, cx| {
-            state.set_cursor_position(Position::new(0, caret), window, cx)
-        });
-    });
+    assert!(!drawn(cx, "slash-command-0"), "no query at the end");
+    // Five ← move the caret back to just after `/sk`: the text doesn't
+    // change, so the menu has to follow the caret itself.
+    cx.simulate_keystrokes("left left left left left");
     cx.run_until_parked();
+    let caret = tab
+        .view
+        .read_with(cx, |view, cx| view.composer.read(cx).cursor());
+    assert_eq!(caret, "Review /sk".len());
     assert!(slash_open(&tab, cx));
+    assert!(
+        drawn(cx, "slash-command-0"),
+        "the menu is drawn for the caret's query"
+    );
 
     cx.simulate_keystrokes("tab");
     cx.run_until_parked();
@@ -7113,6 +7119,43 @@ fn a_skill_completes_at_the_caret_between_existing_text(cx: &mut TestAppContext)
     assert!(!slash_open(&tab, cx));
     assert!(tab.opened().is_empty());
     assert_eq!(sent_prompts(&tab.view, cx), 0);
+
+    // And the menu closes when the caret leaves the query, with no edit to
+    // tell the menu's owner about it.
+    type_in_composer(&tab.view, cx, "Review /sk this");
+    cx.simulate_keystrokes("left left left left left");
+    cx.run_until_parked();
+    assert!(drawn(cx, "slash-command-0"));
+    cx.simulate_keystrokes("left left left");
+    cx.run_until_parked();
+    assert!(!slash_open(&tab, cx));
+    assert!(!drawn(cx, "slash-command-0"));
+}
+
+/// S3: the highlight is the query's, not the draft's: with two `/` queries in
+/// one draft, moving the caret from the second to the first starts at the top
+/// there instead of keeping the row highlighted in the other one.
+#[gpui::test]
+fn the_highlight_belongs_to_the_query_the_caret_is_in(cx: &mut TestAppContext) {
+    let (tab, cx) = slash_tab(&["skill:architecture-docs", "skill:code-review"], cx);
+    type_in_composer(&tab.view, cx, "/sk then /sk");
+    // ↓ highlights the second row for the query at the end of the draft.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    // Nine ← land the caret in the draft's first `/` query.
+    cx.simulate_keystrokes("left left left left left left left left left");
+    cx.run_until_parked();
+    let caret = tab
+        .view
+        .read_with(cx, |view, cx| view.composer.read(cx).cursor());
+    assert_eq!(caret, "/sk".len());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&tab.view, cx),
+        "/skill:architecture-docs then /sk",
+        "the first row of the query at the caret is the one picked"
+    );
 }
 
 #[gpui::test]

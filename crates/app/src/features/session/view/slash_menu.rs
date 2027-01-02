@@ -16,9 +16,22 @@ impl SessionView {
         commands::slash_menu_matches(self.commands(), text, cursor)
     }
 
-    /// The highlighted row of the `/` menu showing `count` rows for `text`.
-    fn slash_cursor(&self, text: &str, count: usize) -> usize {
-        if self.live.slash_query == text {
+    /// Where the `/` query the menu lists for `text` at `caret` begins.
+    fn slash_query_start(text: &str, caret: usize) -> usize {
+        commands::slash_query_at(text, caret).map_or(0, |query| query.start)
+    }
+
+    /// What the highlight was moved on: the draft and where the query it
+    /// listed starts in it, so another query in the same draft starts at the
+    /// top instead of keeping a row the other one highlighted.
+    fn slash_key(text: &str, query_start: usize) -> String {
+        format!("{query_start}\u{1f}{text}")
+    }
+
+    /// The highlighted row of the `/` menu showing `count` rows for the query
+    /// at `query_start` in `text`.
+    fn slash_cursor(&self, text: &str, query_start: usize, count: usize) -> usize {
+        if self.live.slash_query == Self::slash_key(text, query_start) {
             self.live.slash_cursor.min(count.saturating_sub(1))
         } else {
             0
@@ -54,7 +67,8 @@ impl SessionView {
         if n == 0 {
             return false;
         }
-        let cursor = self.slash_cursor(&text, n);
+        let start = Self::slash_query_start(&text, caret);
+        let cursor = self.slash_cursor(&text, start, n);
         match keystroke.key.as_str() {
             "up" | "down" => {
                 let next = if keystroke.key == "up" {
@@ -62,7 +76,7 @@ impl SessionView {
                 } else {
                     (cursor + 1) % n
                 };
-                self.live.slash_query = text;
+                self.live.slash_query = Self::slash_key(&text, start);
                 self.live.slash_cursor = next;
                 self.live.slash_scroll.scroll_to_item(next);
             }
@@ -137,7 +151,8 @@ impl SessionView {
         if matches.is_empty() {
             return None;
         }
-        let cursor = self.slash_cursor(&text, matches.len());
+        let start = Self::slash_query_start(&text, caret);
+        let cursor = self.slash_cursor(&text, start, matches.len());
         Some(
             ui::pop_in(
                 "slash-menu",
