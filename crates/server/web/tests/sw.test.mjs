@@ -173,16 +173,22 @@ test('only shell files are answered by the worker', async (t) => {
   assert.deepEqual(w.calls, []);
 });
 
-test('a new cache version replaces the previous shell cache', async (t) => {
-  const w = worker(t, { fail: true });
+test('a new cache version replaces the previous shell cache and keeps its own', async (t) => {
+  const current = /const CACHE = '([^']+)'/.exec(src)[1];
+  const w = worker(t);
   w.stores.set(
     'gentle-shell-shell-v20',
     new Map([[`${SCOPE}app.js`, new Response('old')]]),
   );
+  const installed = await w.fire('install', {});
+  await Promise.all(installed.waits);
+  w.setOffline();
   const activated = await w.fire('activate', {});
   await Promise.all(activated.waits);
+  assert.deepEqual(w.cacheNames(), [current], 'the previous cache goes and the new one stays');
   const fetched = await w.fire('fetch', { request: app });
   const response = await fetched.response;
-  assert.equal(response.ok, false);
+  assert.equal(response.ok, true);
+  assert.equal(await response.text(), 'net', 'the new cache answers offline');
   await Promise.all(fetched.waits);
 });
