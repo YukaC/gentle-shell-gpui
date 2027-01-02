@@ -10556,6 +10556,35 @@ test('a conversation’s subagent opens its detail with its summary and thread, 
   assert.ok(calls.some(([method, params]) => method === 'cancel_subagent' && params?.id === 'a0'));
 });
 
+test('the subagents sheet and its loading state read in the reader’s language', async (t) => {
+  t.after(() => app.useTexts(null));
+  const calls = [];
+  const pending = [];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes(calls, {
+    summary: () => new Promise((done) => pending.push(() => done(answer({ subagent: subagentAbout })))),
+    thread: () => new Promise((done) => pending.push(() => done(answer({ ok: true, success: true, data: subagentThread })))),
+  }));
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  const sheet = subagentSheetOf(env);
+  const loading = () => textOf(ofClass(sheetBodyOf(env), 'loading')[0]);
+  assert.equal(textOf(byTag(sheet, 'H2')[0]), 'Subagentes');
+  const card = byTag(sheetBodyOf(env), 'LI')[0];
+  await byTag(card, 'BUTTON').find((b) => /Worker/.test(b.textContent)).click();
+  assert.equal(textOf(byTag(sheet, 'H2')[0]), 'Worker');
+  assert.equal(loading(), 'Cargando…', 'the sheet says it is loading as it opens');
+  await settled();
+  assert.equal(loading(), 'Cargando…', 'and while what it reads is on its way');
+  for (const done of pending.splice(0)) done();
+  await settled();
+  await buttonNamed(sheet, 'Volver a Subagentes').click();
+  assert.equal(textOf(byTag(sheet, 'H2')[0]), 'Subagentes');
+  assert.equal(loading(), 'Cargando…');
+});
+
 test('an open subagent is read again on the refresh path and its thread asks only for what changed', async (t) => {
   let version = 7;
   let items = subagentThread.items;

@@ -6062,7 +6062,7 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showAgents() {
-    const sheet = openSheet('Subagents', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'));
+    const sheet = openSheet(ui('subagents'), h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading')));
     const openExpanded = new Set();
     let open = null;
     const who = () => sessionTitle(meta().session || {});
@@ -6106,7 +6106,7 @@ export function conversation(machineId, sessionId) {
     };
 
     const detail = ({ about, loaded, lost, thread, first, threadLost }) => {
-      if (!loaded) return [h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…')];
+      if (!loaded) return [h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading'))];
       const name = who();
       const summary = about ? subagentSummary(about, name, (_, text, node) => node) : [softLine(ui(lost ? 'center_subagent_unread' : 'center_subagent_unlisted', { name }))];
       const body = thread
@@ -6118,7 +6118,7 @@ export function conversation(machineId, sessionId) {
         ]
         : !offers('get_subagent_thread') || threadLost
           ? [softLine(ui('subagent_activity_unavailable'))]
-          : [h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…')];
+          : [h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading'))];
       return [...summary, part(ui('subagent_activity'), body)];
     };
 
@@ -6152,10 +6152,10 @@ export function conversation(machineId, sessionId) {
 
     const show = (agent) => {
       const state = (open = { agent, about: null, loaded: false, lost: false, thread: null, first: 0, threadLost: false, says: '', seq: 0 });
-      sheet.turn(shownAgent(agent.agent) || agent.id, h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'), {
+      sheet.turn(shownAgent(agent.agent) || agent.id, h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading')), {
         back: { label: ui('subagent_back'), go: () => {
           open = null;
-          sheet.turn('Subagents', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'));
+          sheet.turn(ui('subagents'), h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading')));
           draw();
         } },
       });
