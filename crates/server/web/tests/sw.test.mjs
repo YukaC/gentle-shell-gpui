@@ -118,6 +118,8 @@ test('a shell file with no cache answers an error offline and the cached copy st
 });
 
 test('a failed cache write still answers the network response', async (t) => {
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args));
   const w = worker(t, { failPut: true });
   const fetched = await w.fire('fetch', { request: app });
   const response = await fetched.response;
@@ -125,6 +127,23 @@ test('a failed cache write still answers the network response', async (t) => {
   assert.equal(await response.text(), 'net');
   await Promise.all(fetched.waits);
   assert.equal(w.stored(`${SCOPE}app.js`), undefined);
+  assert.ok(
+    warnings.some(([message, error]) => message === 'shell cache write failed' && error?.message === 'quota'),
+    JSON.stringify(warnings),
+  );
+});
+
+test('a failed background refresh is warned about', async (t) => {
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args));
+  const w = worker(t, { fail: true });
+  const fetched = await w.fire('fetch', { request: app });
+  assert.equal((await fetched.response).ok, false);
+  await Promise.all(fetched.waits);
+  assert.ok(
+    warnings.some(([message, error]) => message === 'shell update failed' && error?.message === 'offline'),
+    JSON.stringify(warnings),
+  );
 });
 
 test('api paths are never intercepted or cached', async (t) => {

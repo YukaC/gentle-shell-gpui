@@ -44,10 +44,10 @@ function staleWhileRevalidate(event, request, key) {
     return caches
       .open(CACHE)
       .then((cache) => cache.put(key, copy))
-      .catch(() => {})
+      .catch((error) => console.warn('shell cache write failed', error))
       .then(() => response);
   });
-  event.waitUntil(update.catch(() => {}));
+  event.waitUntil(update.catch((error) => console.warn('shell update failed', error)));
   return caches
     .match(key)
     .then((cached) => cached || update.catch(() => Response.error()));
