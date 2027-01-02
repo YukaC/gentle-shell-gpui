@@ -1770,11 +1770,11 @@ fn accepts_gzip(request: &Request) -> bool {
                 .next()
                 .is_some_and(|name| name.trim().eq_ignore_ascii_case("gzip"))
                 && !fields.any(|field| {
-                    field
-                        .trim()
-                        .strip_prefix("q=")
-                        .and_then(|q| q.trim().parse::<f32>().ok())
-                        == Some(0.0)
+                    let Some((name, value)) = field.split_once('=') else {
+                        return false;
+                    };
+                    name.trim().eq_ignore_ascii_case("q")
+                        && value.trim().parse::<f32>().ok() == Some(0.0)
                 })
         })
 }
@@ -1863,10 +1863,15 @@ fn send(
     let etag = etag
         .map(|tag| format!("ETag: {tag}\r\n"))
         .unwrap_or_default();
+    // A 304 carries no body, so it names no length (RFC 9110 8.6).
+    let length = if status == 304 {
+        String::new()
+    } else {
+        format!("Content-Length: {}\r\n", body.len())
+    };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{encoding}{cache}{etag}\
-         Vary: Accept-Encoding\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\n{length}{encoding}{cache}{etag}\
+         Vary: Accept-Encoding\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
@@ -2897,6 +2902,7 @@ mod tests {
         let etag = header_value(&head, "ETag").expect("an ETag");
         let (head, body) = ask_web(port, "/app.js", &[("If-None-Match", etag)]);
         assert!(head.starts_with("HTTP/1.1 304 Not Modified"), "{head}");
+        assert_eq!(header_value(&head, "Content-Length"), None, "{head}");
         assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
         let (head, body) = ask_web(port, "/app.js", &[("If-None-Match", "\"other\"")]);
         assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
@@ -2925,9 +2931,22 @@ mod tests {
         let (head, body) = ask_web(port, "/app.js", &[]);
         assert_eq!(header_value(&head, "Content-Encoding"), None, "{head}");
         assert_eq!(body, FILES[1].2);
-        let (head, body) = ask_web(port, "/app.js", &[("Accept-Encoding", "gzip;q=0")]);
-        assert_eq!(header_value(&head, "Content-Encoding"), None, "{head}");
-        assert_eq!(body, FILES[1].2);
+        for value in ["gzip;q=0", "gzip;Q=0", "gzip; q = 0"] {
+            let (head, body) = ask_web(port, "/app.js", &[("Accept-Encoding", value)]);
+            assert_eq!(
+                header_value(&head, "Content-Encoding"),
+                None,
+                "{value}: {head}"
+            );
+            assert_eq!(body, FILES[1].2);
+        }
+        let (head, body) = ask_web(port, "/app.js", &[("Accept-Encoding", "gzip; Q = 0.5")]);
+        assert_eq!(
+            header_value(&head, "Content-Encoding"),
+            Some("gzip"),
+            "{head}"
+        );
+        assert_eq!(gunzip(&body), FILES[1].2);
         let (plain_head, plain) = ask_web(port, "/api/machine-themes", &[]);
         assert_eq!(
             header_value(&plain_head, "Content-Encoding"),
@@ -2966,5 +2985,24 @@ mod tests {
         );
         assert!(!head.to_lowercase().contains("content-encoding"), "{head}");
         assert!(head.contains("event: alive\ndata: {}\n\n"), "{head}");
+    }
+
+    #[test]
+    fn a_routed_event_stream_is_never_compressed() {
+        let dir = scratch("stream");
+        let (hub, running, port) = phone(&dir);
+        let (head, body) = ask_web(
+            port,
+            "/api/session?machine=missing&session=none",
+            &[("Accept-Encoding", "gzip")],
+        );
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.contains("Content-Type: text/event-stream"), "{head}");
+        assert_eq!(header_value(&head, "Content-Encoding"), None, "{head}");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("event: ended"), "{body}");
+        running.stop();
+        hub.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

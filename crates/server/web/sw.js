@@ -44,6 +44,7 @@ function staleWhileRevalidate(event, request, key) {
     return caches
       .open(CACHE)
       .then((cache) => cache.put(key, copy))
+      .catch(() => {})
       .then(() => response);
   });
   event.waitUntil(update.catch(() => {}));

@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 const src = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
 const SCOPE = 'https://box.test/secret/';
 
-function worker(t, { reply = () => 'net', fail = false } = {}) {
+function worker(t, { reply = () => 'net', fail = false, failPut = false } = {}) {
   const stores = new Map();
   const calls = [];
   const handlers = {};
@@ -28,6 +28,7 @@ function worker(t, { reply = () => 'net', fail = false } = {}) {
           for (const request of requests) store.set(request.url, (await fetchNow(request)).clone());
         },
         async put(key, response) {
+          if (failPut) throw new Error('quota');
           store.set(key, response);
         },
       };
@@ -114,6 +115,16 @@ test('a shell file with no cache answers an error offline and the cached copy st
   const offline = await cached.fire('fetch', { request: app });
   assert.equal(await (await offline.response).text(), 'net');
   await Promise.all(offline.waits);
+});
+
+test('a failed cache write still answers the network response', async (t) => {
+  const w = worker(t, { failPut: true });
+  const fetched = await w.fire('fetch', { request: app });
+  const response = await fetched.response;
+  assert.equal(response.ok, true);
+  assert.equal(await response.text(), 'net');
+  await Promise.all(fetched.waits);
+  assert.equal(w.stored(`${SCOPE}app.js`), undefined);
 });
 
 test('api paths are never intercepted or cached', async (t) => {
