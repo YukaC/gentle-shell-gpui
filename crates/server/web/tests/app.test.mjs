@@ -5543,6 +5543,21 @@ test('leaving cancels the older messages still to come', async (t) => {
   assert.equal(promptsOf(root).length, 40);
 });
 
+test('a fill whose tick arrives after the page was left can still be stopped', async (t) => {
+  const idle = fakeIdle(t);
+  const { view, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: talk(100, 'm'), state: { isStreaming: false }, questions: [] });
+  await settle();
+  assert.ok(idle.size() > 0, 'the rest of the messages wait for an idle tick');
+  // Another snapshot queues its reset, and the page is left before that frame
+  // draws: the reset still starts a fill that has nowhere to draw to.
+  stream.fire('snapshot', { messages: talk(100, 'n'), state: { isStreaming: false }, questions: [] });
+  view.leave();
+  await settle();
+  while (await idle.tick());
+  assert.doesNotThrow(() => view.leave(), 'stopping a fill that already gave up never throws');
+});
+
 test('a new snapshot cancels the older batches of the one it replaces', async (t) => {
   const idle = fakeIdle(t);
   const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
@@ -5745,6 +5760,27 @@ test('a focused thought in an older message keeps the focus when a same-file sna
   assert.equal(thoughtRows(root).length, 1);
   assert.equal(thoughtRows(root)[0].getAttribute('aria-expanded'), 'true', 'still open');
   assert.equal(document.activeElement, thoughtRows(root)[0], 'and still focused');
+});
+
+test('a thought filled in later never takes the focus the reader gave the composer', async (t) => {
+  const idle = fakeIdle(t);
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const state = { sessionFile: '/a.jsonl' };
+  stream.fire('snapshot', { messages: [thinking('old')], state, questions: [] });
+  await settle();
+  const [opened] = thoughtRows(root);
+  opened.focus();
+  await opened.click();
+  stream.fire('snapshot', { messages: [thinking('old'), ...talk(99, 'm')], state, questions: [] });
+  await settle();
+  assert.equal(thoughtRows(root).length, 0, 'the thought is older than the first paint');
+  const composer = byTag(ofClass(root, 'composer')[0], 'TEXTAREA')[0];
+  composer.focus();
+  assert.equal(document.activeElement, composer);
+  let ticks = 0;
+  while (ticks < 10 && await idle.tick()) ticks++;
+  assert.equal(thoughtRows(root).length, 1);
+  assert.equal(document.activeElement, composer, 'the focus stays where the reader put it');
 });
 
 test('a thought written whole folds at once, and keeps the focus while its message goes on', async (t) => {

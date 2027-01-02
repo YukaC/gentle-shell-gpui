@@ -3948,10 +3948,18 @@ function focusedThought(region) {
   return focused && region.contains(focused) ? focused.getAttribute('data-key') : null;
 }
 
+// Whether the focus is still dropped: nothing holds it, or only a node already
+// taken off the page does (the one drawn again). A reader who put it somewhere
+// else meanwhile, the composer say, keeps it.
+function focusStillDropped() {
+  const at = document.activeElement;
+  return !at || at === document.body || at.isConnected !== true;
+}
+
 function focusThought(region, key) {
   if (!key) return false;
   const thought = [...region.querySelectorAll('.thought')].find((el) => el.getAttribute('data-key') === key);
-  thought?.focus({ preventScroll: true });
+  if (thought && focusStillDropped()) thought.focus({ preventScroll: true });
   return Boolean(thought);
 }
 
@@ -5041,7 +5049,7 @@ export function conversation(machineId, sessionId) {
     if (!left && !frame) frame = requestAnimationFrame(flush);
   }
   function stopFill() {
-    fill?.cancel();
+    fill?.cancel?.();
     fill = null;
   }
   const FILL_TIMEOUT = 200;
@@ -5081,7 +5089,10 @@ export function conversation(machineId, sessionId) {
     let wanted = focus;
     const next = () => {
       state.cancel = null;
-      if (fill !== state || left || c.gone || c.reset) return;
+      if (fill !== state || left || c.gone || c.reset) {
+        if (fill === state) fill = null;
+        return;
+      }
       const below = tx.scrollHeight - state.height;
       if (state.end != null) {
         if (tx.scrollTop !== state.at) state.end = null;
