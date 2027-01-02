@@ -49,8 +49,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// can't be read in time. A `slow-first-state` file in its folder makes its
 /// first `get_state` answer six seconds later from a subshell that takes the
 /// file as it goes, for an agent that starts slowly. `get_messages` gets no
-/// answer while its folder holds `stall-messages`. A `startup` file in its
-/// folder is sourced before it reads any command. Each start appends
+/// answer while its folder holds `stall-messages`. A `log-commands` file in
+/// its folder logs each command it reads to `command-log`. A `startup` file in
+/// its folder is sourced before it reads any command. Each start appends
 /// its pid and its arguments to `agents.pids` and `agents.args` in the
 /// server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
@@ -76,6 +77,7 @@ while IFS= read -r line; do
   case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
+  if [ -f log-commands ]; then printf '%s\n' "$line" >> command-log; fi
   data='{}'
   command=x
   case "$line" in
@@ -17484,6 +17486,42 @@ fn a_slow_starting_agent_still_learns_its_conversation_file() {
     );
     assert_eq!(page["success"], true, "{page}");
     assert_eq!(page["data"]["messages"][0]["content"], "before");
+}
+
+/// A starting agent that never answers `get_state` is still asked for its
+/// context stats: waiting for its conversation file holds no other request
+/// behind it (#2127).
+#[test]
+fn a_starting_agent_that_never_answers_get_state_is_still_asked_for_its_stats() {
+    let scratch = Scratch::new("stallstats");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    // From the start it reads a `get_state` and never answers it, and its
+    // folder logs the commands it reads.
+    std::fs::write(project.join("stall-state"), "").unwrap();
+    std::fs::write(project.join("log-commands"), "").unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    next(&client, "opened");
+    let log = project.join("command-log");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let commands = std::fs::read_to_string(&log).unwrap_or_default();
+        let got = |kind: &str| {
+            commands
+                .lines()
+                .any(|line| line.contains(&format!("\"type\":\"{kind}\"")))
+        };
+        if got("get_session_stats") && got("get_state") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the starting agent did not get both requests: {commands:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// R1: a conversation file that can't be read is never slept on: hibernation
