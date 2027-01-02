@@ -15529,16 +15529,8 @@ fn an_attach_that_waited_for_a_hibernate_times_the_snapshot_of_its_wake() {
             })
             .collect::<Vec<_>>()
     };
-    // The first attach waited for the agent just started and timed it.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while timings().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the first attach was not timed: {}",
-            log()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The agent just started may have answered before the first attach, so
+    // that one timed nothing: whatever it said is the baseline.
     let before = timings().len();
     // Its next `get_state` is answered two seconds later, so the hibernate
     // holds the wake gate while this attach arrives.
@@ -15561,6 +15553,9 @@ fn an_attach_that_waited_for_a_hibernate_times_the_snapshot_of_its_wake() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The hibernate's read keeps its delay; the wake the attach starts gets
+    // none of its own, so only the wait on the hibernate can satisfy the bound.
+    std::fs::remove_file(state_dir(&scratch).join("slow-state")).unwrap();
     let attaching = scratch.client();
     attaching.send(&relay::attach(&session)).unwrap();
     // The hibernate completes: the attach wakes a fresh agent and gets its
