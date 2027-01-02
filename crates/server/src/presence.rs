@@ -40,7 +40,7 @@ impl Presence {
         self.deadline
     }
 
-    pub fn reminders(&mut self, machines: &Value) -> Vec<Key> {
+    pub fn reminders(&mut self, machines: &Value, deliver: bool) -> Vec<Key> {
         let pending: Vec<Approval> = machines
             .as_array()
             .into_iter()
@@ -67,6 +67,11 @@ impl Presence {
             })
             .collect();
         self.reminded.retain(|approval| pending.contains(approval));
+        // Nothing to send to: don't spend the reminder, so it still goes out
+        // once a phone subscribes or ntfy is set.
+        if !deliver {
+            return Vec::new();
+        }
         pending
             .into_iter()
             .filter(|approval| self.reminded.insert(approval.clone()))
@@ -80,12 +85,13 @@ impl Presence {
         machines: &Value,
         now: Instant,
         was_paused: bool,
+        deliver: bool,
     ) -> Turn {
         let paused = self.paused(now);
         let due = if paused {
             Vec::new()
         } else if was_paused {
-            self.reminders(machines)
+            self.reminders(machines, deliver)
                 .into_iter()
                 .map(|key| (key, Change::NeedsYou))
                 .collect()
@@ -150,29 +156,29 @@ mod tests {
         ]));
         let mut presence = Presence::default();
         assert_eq!(
-            presence.reminders(&pending),
+            presence.reminders(&pending, true),
             vec![key("mac", "s1"), key("mac", "s2")]
         );
-        assert!(presence.reminders(&pending).is_empty());
+        assert!(presence.reminders(&pending, true).is_empty());
 
         let changed = machines(json!([
             {"id": "s1", "state": "idle"},
             waiting("s2", "q2b", "select"),
             {"id": "s3", "state": "working"},
         ]));
-        assert_eq!(presence.reminders(&changed), vec![key("mac", "s2")]);
+        assert_eq!(presence.reminders(&changed, true), vec![key("mac", "s2")]);
 
         let later = machines(json!([
             waiting("s1", "q3", "confirm"),
             {"id": "s2", "state": "idle"},
         ]));
-        assert_eq!(presence.reminders(&later), vec![key("mac", "s1")]);
+        assert_eq!(presence.reminders(&later, true), vec![key("mac", "s1")]);
 
         let unreachable = json!([{
             "id": "box", "name": "box", "status": "unreachable",
             "sessions": [waiting("s4", "q4", "confirm")],
         }]);
-        assert!(presence.reminders(&unreachable).is_empty());
+        assert!(presence.reminders(&unreachable, true).is_empty());
     }
 
     #[test]
@@ -187,17 +193,23 @@ mod tests {
         let pending = machines(json!([waiting("s1", "q1", "confirm")]));
 
         presence.active(t0);
-        let paused = presence.turn(found.clone(), &pending, t0 + Duration::from_secs(10), false);
+        let paused = presence.turn(
+            found.clone(),
+            &pending,
+            t0 + Duration::from_secs(10),
+            false,
+            true,
+        );
         assert!(paused.paused);
         assert!(paused.due.is_empty());
 
-        let resume = presence.turn(found.clone(), &pending, t0 + IDLE, true);
+        let resume = presence.turn(found.clone(), &pending, t0 + IDLE, true, true);
         assert!(!resume.paused);
         assert_eq!(resume.due, vec![(mac.clone(), Change::NeedsYou)]);
 
         let answered = machines(json!([{"id": "s1", "state": "idle"}]));
         presence.active(t0 + IDLE);
-        let quiet = presence.turn(vec![], &answered, t0 + IDLE + IDLE, true);
+        let quiet = presence.turn(vec![], &answered, t0 + IDLE + IDLE, true, true);
         assert!(!quiet.paused);
         assert!(quiet.due.is_empty());
 
@@ -206,7 +218,34 @@ mod tests {
             &pending,
             t0 + IDLE + IDLE + Duration::from_secs(1),
             false,
+            true,
         );
         assert_eq!(next.due, found);
+    }
+
+    #[test]
+    fn resume_with_no_notification_target_does_not_spend_the_reminder() {
+        let t0 = Instant::now();
+        let mut presence = Presence::default();
+        let pending = machines(json!([waiting("s1", "q1", "confirm")]));
+        presence.active(t0);
+        let paused = presence.turn(vec![], &pending, t0 + Duration::from_secs(10), false, true);
+        assert!(paused.paused);
+        // The desktop resumes (lock or sleep) while no phone is subscribed and
+        // no ntfy is set: nothing is sent, so the waiting question is still owed.
+        let quiet = presence.turn(vec![], &pending, t0 + IDLE, true, false);
+        assert!(!quiet.paused);
+        assert!(quiet.due.is_empty());
+        // Once a target exists, the next resume reminds it once.
+        let reminded = presence.turn(vec![], &pending, t0 + IDLE + IDLE, true, true);
+        assert_eq!(reminded.due, vec![(key("mac", "s1"), Change::NeedsYou)]);
+        let again = presence.turn(
+            vec![],
+            &pending,
+            t0 + IDLE + IDLE + Duration::from_secs(1),
+            true,
+            true,
+        );
+        assert!(again.due.is_empty());
     }
 }

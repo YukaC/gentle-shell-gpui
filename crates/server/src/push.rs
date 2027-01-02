@@ -580,13 +580,17 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
         let machines = hub.machines();
         let after = states(&machines);
         let found = changes(&before, &after);
-        let turn = hub
-            .presence()
-            .turn(found, &machines, Instant::now(), paused);
-        paused = turn.paused;
         // Read as they are now: the owner may have changed them.
         let channels = crate::notify::Channels::load(&state);
         let targets = channels.targets(!sender.store.list().is_empty());
+        let turn = hub.presence().turn(
+            found,
+            &machines,
+            Instant::now(),
+            paused,
+            !targets.is_empty(),
+        );
+        paused = turn.paused;
         if !turn.due.is_empty() && !targets.is_empty() {
             // For ntfy's link to the session; read once for them all.
             let tailnet = channels
