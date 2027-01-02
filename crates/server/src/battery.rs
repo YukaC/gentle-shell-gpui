@@ -69,13 +69,13 @@ fn read() -> Option<Battery> {
 }
 
 #[cfg(any(test, windows))]
-fn windows(ac: u8, flag: u8, percent: u8) -> Option<Battery> {
+fn windows(_ac: u8, flag: u8, percent: u8) -> Option<Battery> {
     if flag == 255 || flag & 128 != 0 || percent > 100 {
         return None;
     }
     Some(Battery {
         level: percent,
-        charging: ac == 1 || flag & 8 != 0,
+        charging: flag & 8 != 0,
     })
 }
 
@@ -105,7 +105,7 @@ fn linux(root: &std::path::Path) -> Option<Battery> {
         let Some(level) = capacity.filter(|level| *level <= 100) else {
             continue;
         };
-        let charging = matches!(text(&dir, "status").as_str(), "Charging" | "Full");
+        let charging = text(&dir, "status") == "Charging";
         return Some(Battery { level, charging });
     }
     None
@@ -128,7 +128,7 @@ fn pmset(text: &str) -> Option<Battery> {
     let state = line.split(';').nth(1)?.trim();
     Some(Battery {
         level,
-        charging: matches!(state, "charging" | "charged" | "finishing charge"),
+        charging: matches!(state, "charging" | "finishing charge"),
     })
 }
 
@@ -174,6 +174,9 @@ mod tests {
     #[test]
     fn windows_reads_only_a_system_battery_with_a_percentage() {
         assert_eq!(windows(1, 8, 85), b(85, true));
+        // Plugged in and full is not charging: only the charging flag bit is.
+        assert_eq!(windows(1, 1, 100), b(100, false));
+        assert_eq!(windows(1, 0, 95), b(95, false));
         assert_eq!(windows(0, 1, 42), b(42, false));
         assert_eq!(windows(1, 128, 100), None);
         assert_eq!(windows(255, 255, 255), None);
@@ -213,6 +216,14 @@ mod tests {
         );
         assert_eq!(linux(&root), b(50, false));
         let _ = std::fs::remove_dir_all(&root);
+        let root = scratch("linux-full");
+        supply(
+            &root,
+            "BAT0",
+            &[("type", "Battery"), ("capacity", "100"), ("status", "Full")],
+        );
+        assert_eq!(linux(&root), b(100, false));
+        let _ = std::fs::remove_dir_all(&root);
         let root = scratch("linux-none");
         supply(
             &root,
@@ -231,7 +242,8 @@ mod tests {
             )
         };
         assert_eq!(pmset(&line("charging", "true")), b(85, true));
-        assert_eq!(pmset(&line("charged", "true")), b(85, true));
+        assert_eq!(pmset(&line("finishing charge", "true")), b(85, true));
+        assert_eq!(pmset(&line("charged", "true")), b(85, false));
         assert_eq!(pmset(&line("discharging", "true")), b(85, false));
         assert_eq!(pmset(&line("discharging", "false")), None);
         assert_eq!(pmset("Now drawing from 'AC Power'\n"), None);

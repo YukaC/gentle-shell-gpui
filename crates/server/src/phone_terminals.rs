@@ -158,12 +158,26 @@ impl Grants {
     }
 
     pub fn claim(&self, request: &str) -> Option<(String, String)> {
+        self.claim_at(request, Instant::now())
+    }
+
+    fn claim_at(&self, request: &str, now: Instant) -> Option<(String, String)> {
         let mut inner = self.inner.lock().unwrap();
+        inner.pending.retain(|pending| pending.expires > now);
         let at = inner
             .pending
             .iter()
             .position(|pending| pending.id == request && pending.allowed.is_some())?;
         inner.pending.remove(at).allowed
+    }
+
+    pub fn has(&self, grant: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .grants
+            .iter()
+            .any(|saved| saved.id == grant)
     }
 
     pub fn authorize(&self, token: &str) -> Option<String> {
@@ -254,6 +268,34 @@ mod tests {
         assert!(!saved.contains(&token), "{saved}");
         assert!(saved.contains(&hash(&token)), "{saved}");
         assert_eq!(grants.claim(request), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expired_code_cannot_be_claimed() {
+        let dir = scratch("claim-expire");
+        let grants = Grants::load(&dir);
+        let expired = grants.request().unwrap();
+        let now = Instant::now();
+        grants
+            .allow_at(expired["code"].as_str().unwrap(), now)
+            .unwrap();
+        assert_eq!(
+            grants.claim_at(
+                expired["id"].as_str().unwrap(),
+                now + CODE_TTL + Duration::from_secs(1)
+            ),
+            None
+        );
+        let fresh = grants.request().unwrap();
+        let fresh_now = Instant::now();
+        grants
+            .allow_at(fresh["code"].as_str().unwrap(), fresh_now)
+            .unwrap();
+        let (token, grant) = grants
+            .claim_at(fresh["id"].as_str().unwrap(), fresh_now)
+            .unwrap();
+        assert_eq!(grants.authorize(&token), Some(grant));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

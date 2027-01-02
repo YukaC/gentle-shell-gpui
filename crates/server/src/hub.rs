@@ -337,13 +337,44 @@ struct Link {
     stopped: AtomicBool,
     /// Its server is this one.
     itself: AtomicBool,
+    /// Which connection is current, so an old though still waking poller can't ask it.
+    generation: AtomicU64,
+    /// Dropping it stops the current connection's battery poller at once.
+    battery: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl Link {
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake.lock().unwrap().take();
-        self.connection.lock().unwrap().take();
+        self.disconnect();
+    }
+
+    /// Install `peer` as the current connection, stopping the old poller: the
+    /// first message to it is the battery one, or none when it is replaced.
+    fn connect(&self, peer: Peer) -> u64 {
+        drop(self.battery.lock().unwrap().take());
+        let mut connection = self.connection.lock().unwrap();
+        *connection = Some(peer);
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Let go of the connection, and its battery poller with it.
+    fn disconnect(&self) {
+        {
+            let mut connection = self.connection.lock().unwrap();
+            connection.take();
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(self.battery.lock().unwrap().take());
+    }
+
+    /// Poll this connection's battery until it is replaced or ends.
+    fn watch_battery(self: &Arc<Self>, generation: u64) -> std::thread::JoinHandle<()> {
+        let (wake, woken) = mpsc::channel();
+        drop(self.battery.lock().unwrap().replace(wake));
+        let link = self.clone();
+        std::thread::spawn(move || battery_loop(&link, generation, BATTERY_REFRESH, &woken))
     }
 
     /// Send `message`, which carries `id`, and wait for the message
@@ -1023,18 +1054,40 @@ impl Hub {
             .ok_or_else(silent)?;
         let connection = Arc::new(connection);
         let stop = Arc::new(AtomicBool::new(false));
+        if let Err(failure) =
+            self.register_terminal(machine, &opened, grant, &connection, stop.clone())
+        {
+            // The phone was revoked while the machine opened it: let it go.
+            let _ = connection.send(&json!({"type":"terminal_close", "id":self.next("close"),
+                "terminal":opened}));
+            return Err(failure);
+        }
+        Ok((opened, connection, stop))
+    }
+
+    fn register_terminal(
+        &self,
+        machine: &str,
+        terminal: &str,
+        grant: &str,
+        connection: &Arc<Connection>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), Failure> {
         let mut active = self.terminals.lock().unwrap();
+        if !self.grants.has(grant) {
+            return Err(Failure::Refused("terminal access was revoked".into()));
+        }
         active.retain(|entry| {
             entry.connection.upgrade().is_some() && !entry.stop.load(Ordering::SeqCst)
         });
         active.push(ActiveTerminal {
             machine: machine.to_string(),
-            terminal: opened.clone(),
+            terminal: terminal.to_string(),
             grant: grant.to_string(),
-            connection: Arc::downgrade(&connection),
-            stop: stop.clone(),
+            connection: Arc::downgrade(connection),
+            stop,
         });
-        Ok((opened, connection, stop))
+        Ok(())
     }
 
     fn terminal_control(
@@ -1045,6 +1098,9 @@ impl Hub {
     ) -> Result<Arc<Connection>, Failure> {
         let unknown = || Failure::Refused("that terminal is not open from this phone".into());
         let active = self.terminals.lock().unwrap();
+        if !self.grants.has(grant) {
+            return Err(Failure::Refused("terminal access was revoked".into()));
+        }
         let entry = active
             .iter()
             .find(|entry| entry.machine == machine && entry.terminal == terminal)
@@ -1479,6 +1535,8 @@ impl Hub {
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
             itself: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            battery: Mutex::default(),
         });
         self.links.lock().unwrap().push(link.clone());
         let hub = Arc::downgrade(self);
@@ -1649,7 +1707,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     Target::This => Some(std::env::consts::OS.to_string()),
                     _ => plain::server_os(&hello).map(str::to_string),
                 };
-                *link.connection.lock().unwrap() = Some(Peer {
+                let generation = link.connect(Peer {
                     relay: connection,
                     bot_definitions: wire::supports_bot_definitions(&hello),
                     bot_assignments: wire::supports_bot_assignments(&hello),
@@ -1663,24 +1721,19 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     answers_listed: plain::answers_listed(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
-                    link.connection.lock().unwrap().take();
+                    link.disconnect();
                     return;
                 }
                 link.seen.lock().unwrap().connected(now_ms(), os);
                 notify(hub);
                 let since = Instant::now();
                 if wire::supports_battery(&hello) {
-                    let ticker = link.clone();
-                    std::thread::spawn(move || {
-                        while ask_battery(&ticker) {
-                            std::thread::sleep(BATTERY_REFRESH);
-                        }
-                    });
+                    let _ = link.watch_battery(generation);
                 }
                 while let Ok(message) = incoming.recv_blocking() {
                     heard(hub, link, &message);
                 }
-                link.connection.lock().unwrap().take();
+                link.disconnect();
                 link.pending.lock().unwrap().clear();
                 if since.elapsed() >= LAST_RETRY {
                     // It held a while: try again soon.
@@ -1711,10 +1764,23 @@ fn notify(hub: &Weak<Hub>) {
     }
 }
 
-fn ask_battery(link: &Link) -> bool {
-    link.connection
-        .lock()
-        .unwrap()
+fn battery_loop(link: &Link, generation: u64, refresh: Duration, woken: &mpsc::Receiver<()>) {
+    while ask_battery(link, generation) {
+        if !matches!(
+            woken.recv_timeout(refresh),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return;
+        }
+    }
+}
+
+fn ask_battery(link: &Link, generation: u64) -> bool {
+    let connection = link.connection.lock().unwrap();
+    if link.generation.load(Ordering::SeqCst) != generation {
+        return false;
+    }
+    connection
         .as_ref()
         .is_some_and(|peer| peer.relay.send(&wire::battery("battery")).is_ok())
 }
@@ -1722,8 +1788,13 @@ fn ask_battery(link: &Link) -> bool {
 /// Take `message` from `link`'s server: its sessions, or an answer.
 fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
     if message["type"] == "battery" {
-        link.seen.lock().unwrap().battery = crate::battery::parse(&message["battery"]);
-        notify(hub);
+        let battery = crate::battery::parse(&message["battery"]);
+        let mut seen = link.seen.lock().unwrap();
+        if seen.battery != battery {
+            seen.battery = battery;
+            drop(seen);
+            notify(hub);
+        }
         return;
     }
     if message["type"] == "sessions" {
@@ -2269,5 +2340,158 @@ mod tests {
         );
         assert_eq!(Target::of(&entry("10.0.0.2", 47470, "SHA256:abc")), None);
         assert_eq!(Target::of(&entry("", 0, THIS_MACHINE)), None);
+    }
+
+    fn test_hub(name: &str) -> Arc<Hub> {
+        let dir = std::env::temp_dir().join(format!("gss-hub-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Arc::new(Hub {
+            paths: Paths::in_dir(&dir),
+            instance: "test".into(),
+            name: OnceLock::new(),
+            links: Mutex::default(),
+            watchers: Mutex::default(),
+            viewers: Mutex::default(),
+            post: Mutex::default(),
+            grants: crate::phone_terminals::Grants::load(&dir),
+            terminals: Mutex::default(),
+            counter: AtomicU64::new(0),
+        })
+    }
+
+    fn test_link() -> Arc<Link> {
+        Arc::new(Link {
+            id: "box".into(),
+            name: Mutex::new("box".into()),
+            target: Target::This,
+            seen: Mutex::new(Seen::new()),
+            connection: Mutex::default(),
+            pending: Pending::default(),
+            wake: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            itself: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            battery: Mutex::default(),
+        })
+    }
+
+    fn test_peer(relay: Connection) -> Peer {
+        Peer {
+            relay,
+            bot_definitions: false,
+            bot_assignments: false,
+            bot_assignment_replies: false,
+            bot_assignment_runs: false,
+            bot_activations: false,
+            bot_delete: false,
+            theme: false,
+            agents: false,
+            terminals: false,
+            answers_listed: false,
+        }
+    }
+
+    fn connection_pair() -> (Connection, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(address).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let connection =
+            Connection::plain(pi_rpc::remote::Stream::Tcp(client), "test".into()).unwrap();
+        (connection, peer)
+    }
+
+    fn read_battery_line(peer: &mut std::net::TcpStream) -> String {
+        use std::io::Read as _;
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while matches!(peer.read(&mut byte), Ok(1)) {
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        String::from_utf8_lossy(&line).into_owned()
+    }
+
+    #[test]
+    fn a_battery_poller_belongs_to_its_connection() {
+        let (first, mut first_peer) = connection_pair();
+        let (second, mut second_peer) = connection_pair();
+        let link = test_link();
+        let generation = link.connect(test_peer(first));
+        let poller = link.watch_battery(generation);
+        first_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(read_battery_line(&mut first_peer).contains("\"battery\""));
+
+        // Replaced: the old poller ends and never asks the new connection.
+        let next = link.connect(test_peer(second));
+        poller.join().unwrap();
+        second_peer
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert!(
+            std::io::Read::read(&mut second_peer, &mut byte).is_err(),
+            "the old poller asked the new connection"
+        );
+
+        // Ended: the poller stops at once, not after the refresh wait.
+        let poller = link.watch_battery(next);
+        second_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(read_battery_line(&mut second_peer).contains("\"battery\""));
+        let stopped = Instant::now();
+        link.disconnect();
+        poller.join().unwrap();
+        assert!(
+            stopped.elapsed() < Duration::from_secs(5),
+            "the poller kept waiting on a gone connection"
+        );
+    }
+
+    #[test]
+    fn a_battery_reply_is_news_only_when_it_changes() {
+        let hub = test_hub("battery-news");
+        let link = test_link();
+        let watching = hub.watch();
+        let reply =
+            |level: u8| json!({"type": "battery", "battery": {"level": level, "charging": true}});
+        heard(&Arc::downgrade(&hub), &link, &reply(80));
+        assert!(watching.try_recv().is_ok());
+        heard(&Arc::downgrade(&hub), &link, &reply(80));
+        assert!(watching.try_recv().is_err(), "the same battery is not news");
+        heard(&Arc::downgrade(&hub), &link, &reply(79));
+        assert!(watching.try_recv().is_ok(), "a changed battery is news");
+        let _ = std::fs::remove_dir_all(hub.state());
+    }
+
+    #[test]
+    fn a_terminal_whose_grant_was_revoked_is_not_registered() {
+        let hub = test_hub("terminal-revoke");
+        let (connection, _peer) = connection_pair();
+        let connection = Arc::new(connection);
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = hub.grants.request().unwrap();
+        let grant = hub.grants.allow(asked["code"].as_str().unwrap()).unwrap();
+        hub.grants.revoke(&grant).unwrap();
+        assert!(
+            hub.register_terminal(THIS, "t1", &grant, &connection, stop.clone())
+                .is_err()
+        );
+        assert!(hub.terminals.lock().unwrap().is_empty());
+
+        let asked = hub.grants.request().unwrap();
+        let grant = hub.grants.allow(asked["code"].as_str().unwrap()).unwrap();
+        hub.register_terminal(THIS, "t2", &grant, &connection, stop)
+            .unwrap();
+        assert_eq!(hub.terminals.lock().unwrap().len(), 1);
+        hub.grants.revoke(&grant).unwrap();
+        assert!(hub.terminal_control(THIS, "t2", &grant).is_err());
+        let _ = std::fs::remove_dir_all(hub.state());
     }
 }
