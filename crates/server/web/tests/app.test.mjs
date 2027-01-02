@@ -11318,7 +11318,7 @@ test('Stats goes on to the next session when one fails, and tells why only when 
 // A session screen whose host holds every read until the test gives its answer.
 async function gatedScreen(t, { fail = [] } = {}) {
   const log = [];
-  const gates = new Map();
+  const gates = new Map(); // for each read, the answers it still waits for
   const failing = new Set(fail);
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])], (path, request) => {
     if (path !== 'api/command' && path !== 'api/desktop') return answer({ ok: true, data: {} });
@@ -11326,7 +11326,10 @@ async function gatedScreen(t, { fail = [] } = {}) {
     const name = path === 'api/desktop' ? body.method : body.command?.type;
     log.push(name);
     if (failing.has(name)) return Promise.resolve(answer({ ok: false, success: false, error: `${name} failed` }));
-    return new Promise((resolve) => gates.set(name, (data) => resolve(answer({ ok: true, success: true, data }))));
+    return new Promise((resolve) => {
+      const give = (data) => resolve(answer({ ok: true, success: true, data }));
+      gates.set(name, [...(gates.get(name) || []), give]);
+    });
   });
   const view = app.conversation('m', 's1');
   env.leaves.push(() => view.leave());
@@ -11340,7 +11343,12 @@ async function gatedScreen(t, { fail = [] } = {}) {
       stream.fire('snapshot', { messages: [], state: { isStreaming: false, model: { provider: 'anthropic', id: 'opus', name: 'Opus' }, thinkingLevel: 'high' }, questions: [] });
       await settled();
     },
-    give: async (name, data) => { gates.get(name)(data); await settled(); },
+    give: async (name, data) => {
+      const waiting = gates.get(name) || [];
+      assert.ok(waiting.length, `a read of ${name} is on its way`);
+      waiting.shift()(data);
+      await settled();
+    },
     chips: () => bar().map((b) => b.getAttribute('aria-label')),
     chip: (prefix) => bar().find((b) => b.getAttribute('aria-label').startsWith(prefix)),
   };
@@ -11407,4 +11415,39 @@ test('a desktop read that fails later keeps the control it drew before', async (
   await env.snapshot();
   await env.give('capabilities', { methods: ['list_jobs'] });
   assert.equal(env.chip('Background').getAttribute('aria-label'), 'Background processes: 1');
+});
+
+test('an answer from the agent before a snapshot is not put on the bar', async (t) => {
+  const env = await gatedScreen(t);
+  await env.snapshot(); // the first agent
+  await env.give('capabilities', { methods: ['get_permission_mode', 'set_permission_mode'] });
+  // Its permission mode is on its way when another agent's snapshot comes.
+  await env.snapshot();
+  await env.give('get_permission_mode', { mode: 'yolo' });
+  await env.give('get_state', { model: { provider: 'openai', id: 'gpt-9', name: 'GPT-9' }, thinkingLevel: 'low' });
+  assert.equal(env.chip('Permission'), undefined, 'the mode of another agent is not this one’s');
+  assert.equal(env.chip('Model').getAttribute('aria-label'), 'Model: Opus. Change it');
+  assert.equal(env.chip('Effort').getAttribute('aria-label'), 'Effort: high. Change it');
+  // This agent’s own answers are the ones the bar keeps.
+  await env.give('capabilities', { methods: ['get_permission_mode', 'set_permission_mode'] });
+  await env.give('get_permission_mode', { mode: 'normal' });
+  await env.give('get_state', { model: { provider: 'openai', id: 'gpt-9', name: 'GPT-9' }, thinkingLevel: 'low' });
+  assert.equal(env.chip('Permission').getAttribute('aria-label'), 'Permission mode: Normal. Change it');
+  assert.equal(env.chip('Model').getAttribute('aria-label'), 'Model: GPT-9. Change it');
+  assert.equal(env.chip('Effort').getAttribute('aria-label'), 'Effort: low. Change it');
+});
+
+test('the Stats sheet opens on the stats read alone, without waiting for the state read', async (t) => {
+  const env = await gatedScreen(t);
+  await env.snapshot();
+  await env.give('capabilities', { methods: ['get_session_stats'] });
+  await env.give('get_session_stats', { contextUsage: { percent: 42 }, totalMessages: 7 });
+  assert.equal(env.chip('Context').getAttribute('aria-label'), 'Context used: 42%. Session stats');
+  // The state read is still on its way, and the sheet does not wait for it.
+  const opened = env.chip('Context').click();
+  await env.give('get_session_stats', { contextUsage: { percent: 42 }, totalMessages: 7 });
+  const sheet = ofClass(env.appEl, 'sheet-body')[0];
+  assert.ok(sheet, 'the sheet opened without the state read');
+  assert.match(textOf(sheet), /Messages7/);
+  await opened;
 });

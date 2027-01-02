@@ -4638,6 +4638,9 @@ export function conversation(machineId, sessionId) {
   // The composer bar: what the agent runs with, and what the session's
   // extension reports (null: not asked yet).
   const bar = { model: null, thinking: null, percent: null, stats: null, agents: null, jobs: null, changes: null, profile: null, mode: null };
+  // The snapshot the bar's reads are for: one that answers after a newer
+  // snapshot is about the agent before it, and its values are not this one's.
+  let barEpoch = 0;
   const images = []; // {type, mimeType, data, url} waiting to be sent
   const files = []; // {name, size, blob, path} waiting too; `path` once the session's machine has it
   let sending = []; // those of them on their way
@@ -5792,24 +5795,27 @@ export function conversation(machineId, sessionId) {
     edge();
   }
 
-  async function refreshAgent() {
+  // The stats read is handed back so a screen that only needs it, as Stats
+  // does, opens on it without waiting for the state read.
+  function refreshAgent() {
+    const epoch = barEpoch;
     const read = (type, keep) => command({ type }).then((answer) => {
+      if (epoch !== barEpoch) return;
       keep(answer?.data);
       drawBar();
     }, () => {});
-    await Promise.all([
-      read('get_state', (st) => {
-        if (st) {
-          bar.model = st.model || bar.model;
-          bar.thinking = st.thinkingLevel || bar.thinking;
-        }
-      }),
-      read('get_session_stats', (stats) => {
-        bar.stats = stats || null;
-        bar.percent = stats?.contextUsage?.percent ?? bar.percent;
-      }),
-    ]);
-    drawBar();
+    const state = read('get_state', (st) => {
+      if (st) {
+        bar.model = st.model || bar.model;
+        bar.thinking = st.thinkingLevel || bar.thinking;
+      }
+    });
+    const stats = read('get_session_stats', (stats) => {
+      bar.stats = stats || null;
+      bar.percent = stats?.contextUsage?.percent ?? bar.percent;
+    });
+    Promise.all([state, stats]).then(() => { if (epoch === barEpoch) drawBar(); });
+    return { stats };
   }
 
   // A read that fails keeps what was last read: the chip stays, and its
@@ -5823,7 +5829,9 @@ export function conversation(machineId, sessionId) {
       return;
     }
     desktopBusy = true;
+    const epoch = barEpoch;
     const read = (method, keep) => ask(method).then((data) => {
+      if (epoch !== barEpoch) return;
       keep(data);
       drawBar();
     }, () => {});
@@ -5996,7 +6004,7 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showStats() {
-    await refreshAgent();
+    await refreshAgent().stats;
     const st = bar.stats || {};
     const tokens = st.tokens || {};
     const usage = st.contextUsage || {};
@@ -6193,6 +6201,7 @@ export function conversation(machineId, sessionId) {
         loadSnapshot(snap);
         schedule();
         // Another agent may answer now, with its own model and permissions.
+        barEpoch += 1;
         announcing = null;
         bar.model = null;
         bar.thinking = null;
