@@ -319,8 +319,9 @@ pub fn slash_query_at(text: &str, cursor: usize) -> Option<Range<usize>> {
     let before = &text[..cursor.min(text.len())];
     let start = before.rfind('/')?;
     let word = before[..start].chars().next_back();
-    (!before[start..].contains(char::is_whitespace) && word.is_none_or(char::is_whitespace))
-        .then_some(start..before.len())
+    (!before[start..].contains(char::is_whitespace)
+        && word.is_none_or(|before| before.is_whitespace() || before == ','))
+    .then_some(start..before.len())
 }
 
 pub fn slash_menu_matches(
@@ -430,6 +431,28 @@ mod tests {
         assert_eq!(slash_query_at("see/sk", 6), None);
         assert_eq!(slash_query_at("/sk and more", 12), None);
         assert_eq!(slash_query_at("", 0), None);
+    }
+
+    #[test]
+    fn a_comma_separates_one_skill_reference_from_the_next_query() {
+        assert_eq!(slash_query_at(",/sk", 4), Some(1..4));
+        assert_eq!(slash_query_at("/skill:a,/code", 14), Some(9..14));
+        let commands = vec![
+            pi("skill:architecture-docs", false),
+            pi("skill:code-review", false),
+            pi("compact", false),
+        ];
+        // The token before a comma ends at it, and past the draft's start only
+        // skills answer the query after it.
+        assert_eq!(
+            at_end(&commands, "/skill:architecture-docs,/code"),
+            ["skill:code-review"]
+        );
+        assert_eq!(
+            at_end(&commands, "fix /skill:architecture-docs,/arch"),
+            ["skill:architecture-docs"]
+        );
+        assert!(at_end(&commands, "/skill:architecture-docs,/comp").is_empty());
     }
 
     #[test]
