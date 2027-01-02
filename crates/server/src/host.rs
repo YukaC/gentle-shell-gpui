@@ -6156,6 +6156,18 @@ impl Server {
         // file to the snapshot asked below, when nobody follows it yet
         // (#2110).
         let remembers = self.wake_locked(number, session, None, StateRead::Attach)?;
+        self.attach_owed(number, session, history_paging, remembers)
+    }
+
+    /// The attach after a wake left `remembers`: whatever keeps it from asking
+    /// the snapshot it woke for leaves a read of its own to remember the file.
+    fn attach_owed(
+        self: &Arc<Self>,
+        number: u64,
+        session: &str,
+        history_paging: bool,
+        remembers: bool,
+    ) -> Result<bool, Refusal> {
         // Whatever keeps this attach from asking that snapshot — a client
         // that detached meanwhile, another already attached here, a relay that
         // failed — leaves a read of its own to remember the file.
@@ -9208,6 +9220,132 @@ mod tests {
             commands.matches("\"type\":\"get_state\"").count(),
             1,
             "a file that was asked for, or owed by nobody, was read anyway: {commands:?}"
+        );
+    }
+
+    fn owed_fixture(name: &str) -> (Arc<Server>, StateDir, StandIn) {
+        #[cfg(unix)]
+        let server = test_server(name, None);
+        #[cfg(not(unix))]
+        let server = test_server(name);
+        let state = StateDir(server.clone());
+        asleep(&server, "work");
+        let agent = StandIn::new(name);
+        server
+            .state
+            .lock()
+            .unwrap()
+            .session("work")
+            .unwrap()
+            .process = Some(agent.process.clone());
+        (server, state, agent)
+    }
+
+    fn local_connection() -> (Connection, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let connection = Connection::plain(Stream::Tcp(accepted), "test".into()).unwrap();
+        (connection, peer)
+    }
+
+    fn waits_for_owed_file(server: &Arc<Server>, agent: &StandIn) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let commands = std::fs::read_to_string(agent.log()).unwrap_or_default();
+            if commands.contains("\"type\":\"get_session_stats\"")
+                && server.knows_file("work", &agent.file().display().to_string())
+            {
+                return commands;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the owed file was never read: {commands:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_attach_refused_by_a_stopped_agent_still_reads_its_owed_file() {
+        let (server, _state, agent) = owed_fixture("owed-refused");
+        server.state.lock().unwrap().session("work").unwrap().ended = Some("gone".into());
+        let err = server
+            .attach_owed(1, "work", false, true)
+            .expect_err("a stopped agent is refused");
+        assert!(
+            err.reason.contains("that session's agent stopped: gone"),
+            "{:?}",
+            err.reason
+        );
+        let commands = waits_for_owed_file(&server, &agent);
+        assert_eq!(
+            commands.matches("\"type\":\"get_state\"").count(),
+            1,
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn an_attach_whose_client_left_still_reads_its_owed_file() {
+        let (server, _state, agent) = owed_fixture("owed-detached");
+        let err = server
+            .attach_owed(1, "work", false, true)
+            .expect_err("a detached client cannot attach");
+        assert!(err.reason.contains("not attached"), "{:?}", err.reason);
+        let commands = waits_for_owed_file(&server, &agent);
+        assert_eq!(
+            commands.matches("\"type\":\"get_state\"").count(),
+            1,
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn an_attach_already_attached_still_reads_its_owed_file() {
+        let (server, _state, agent) = owed_fixture("owed-attached");
+        let (connection, _peer) = local_connection();
+        {
+            let mut state = server.state.lock().unwrap();
+            state.clients.push(Client::new(1, connection, Via::Local));
+            state.client(1).unwrap().attached.push(Attachment {
+                session: "work".into(),
+                number: 99,
+                pending: Pending::default(),
+                paging: None,
+                forwarding: None,
+            });
+        }
+        let err = server
+            .attach_owed(1, "work", false, true)
+            .expect_err("an attached client cannot attach again");
+        assert!(err.reason.contains("already attached"), "{:?}", err.reason);
+        let commands = waits_for_owed_file(&server, &agent);
+        assert_eq!(
+            commands.matches("\"type\":\"get_state\"").count(),
+            1,
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn an_attach_that_asks_its_snapshot_reads_the_file_once() {
+        let (server, _state, agent) = owed_fixture("owed-asked");
+        let (connection, _peer) = local_connection();
+        server
+            .state
+            .lock()
+            .unwrap()
+            .clients
+            .push(Client::new(1, connection, Via::Local));
+        assert_eq!(server.attach_owed(1, "work", false, true).ok(), Some(true));
+        let commands = waits_for_owed_file(&server, &agent);
+        std::thread::sleep(Duration::from_millis(300));
+        let commands_after = std::fs::read_to_string(agent.log()).unwrap_or_default();
+        assert_eq!(
+            commands_after.matches("\"type\":\"get_state\"").count(),
+            1,
+            "{commands:?} / {commands_after:?}"
         );
     }
 
