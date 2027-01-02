@@ -10956,6 +10956,133 @@ test('a failed read of the feed’s plan is tried again on the next redraw and t
   assert.doesNotMatch(textOf(pill()), /Stale tool task/);
 });
 
+test('two failed reads of the feed’s plan back off, then the next one shows it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const reads = [];
+  let failures = 2;
+  const session = { id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000 };
+  const env = page(t, [studio([session])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      reads.push(Date.now());
+      if (failures > 0) {
+        failures -= 1;
+        return Promise.reject(new TypeError('gone'));
+      }
+      return answer({ todo: [{ title: 'Feed build', status: 'in_progress' }, { title: 'Feed map', status: 'done' }] });
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+      { title: 'Stale tool task', status: 'in_progress' }] } } },
+  ], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const pill = () => classed(env.root, 'todo-pill')[0];
+  session.todo = { done: 1, doing: 1, blocked: 0, total: 2, rev: 7, now: 'Feed build' };
+  view.machines();
+  await settled();
+  assert.equal(reads.length, 1, 'the first read fails');
+  stream.fire('resolved', { id: 'q1' });
+  await settled();
+  assert.equal(reads.length, 2, 'the second read fails');
+  assert.match(textOf(pill()), /Stale tool task/);
+  stream.fire('resolved', { id: 'q2' });
+  await settled();
+  assert.equal(reads.length, 2, 'a draw within the backoff reads nothing');
+  t.mock.timers.tick(999);
+  stream.fire('resolved', { id: 'q3' });
+  await settled();
+  assert.equal(reads.length, 2, 'still inside the backoff');
+  t.mock.timers.tick(1);
+  stream.fire('resolved', { id: 'q4' });
+  await settled();
+  assert.equal(reads.length, 3, 'the backoff ends and the next draw reads again');
+  assert.match(textOf(pill()), /Feed build/);
+  assert.doesNotMatch(textOf(pill()), /Stale tool task/);
+});
+
+test('a failed read of the feed’s plan stays quiet until the page refreshes', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const reads = [];
+  let failures = 2;
+  const session = { id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000 };
+  const env = page(t, [studio([session])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      reads.push(path);
+      if (failures > 0) {
+        failures -= 1;
+        return Promise.reject(new TypeError('gone'));
+      }
+      return answer({ todo: [{ title: 'Feed build', status: 'in_progress' }, { title: 'Feed map', status: 'done' }] });
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  session.todo = { done: 1, doing: 1, blocked: 0, total: 2, rev: 7, now: 'Feed build' };
+  view.machines();
+  await settled();
+  stream.fire('resolved', { id: 'q1' });
+  await settled();
+  assert.equal(reads.length, 2);
+  for (const id of ['q2', 'q3', 'q4']) {
+    stream.fire('resolved', { id });
+    await settled();
+  }
+  assert.equal(reads.length, 2, 'no automatic retry within the backoff');
+  view.machines();
+  await settled();
+  assert.equal(reads.length, 3, 'a visible refresh tries again at once');
+  assert.match(textOf(classed(env.root, 'todo-pill')[0]), /Feed build/);
+});
+
+test('a failed plan read is forgotten once the plan goes away', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const reads = [];
+  let failures = 2;
+  const session = { id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000 };
+  const env = page(t, [studio([session])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      reads.push(path);
+      if (failures > 0) {
+        failures -= 1;
+        return Promise.reject(new TypeError('gone'));
+      }
+      return answer({ todo: [{ title: 'Next plan', status: 'in_progress' }] });
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  session.todo = { done: 0, doing: 1, blocked: 0, total: 1, rev: 7, now: 'Old plan' };
+  view.machines();
+  await settled();
+  stream.fire('resolved', { id: 'q1' });
+  await settled();
+  assert.equal(reads.length, 2);
+  session.todo = undefined;
+  view.machines();
+  await settled();
+  stream.fire('resolved', { id: 'q2' });
+  await settled();
+  assert.equal(reads.length, 2, 'no plan, no read');
+  session.todo = { done: 0, doing: 1, blocked: 0, total: 1, rev: 8, now: 'Next plan' };
+  stream.fire('resolved', { id: 'q3' });
+  await settled();
+  assert.equal(reads.length, 3, 'the new plan is read at once, without the old backoff');
+  assert.match(textOf(classed(env.root, 'todo-pill')[0]), /Next plan/);
+});
+
 test('the Plan sheet that is open follows the plan when the feed’s tasks land', async (t) => {
   let give;
   const session = { id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000,
