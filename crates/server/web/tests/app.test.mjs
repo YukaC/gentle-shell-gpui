@@ -11360,9 +11360,9 @@ test('the machine chip shows the selected machine battery and hides it when abse
 // requests recorded. `route` answers a request before these defaults do. Each
 // page imports the app anew, as its own language, to boot it again.
 let terminalPages = 0;
-async function terminalPage(t, { route } = {}) {
+async function terminalPage(t, { route, language = `en-x-terminal-page-${++terminalPages}` } = {}) {
   const calls = [];
-  const env = await phoneViews(t, `en-x-terminal-page-${++terminalPages}`, async (path, options) => {
+  const env = await phoneViews(t, language, async (path, options) => {
     const body = options?.body ? JSON.parse(options.body) : null;
     calls.push([path, body]);
     const answered = await route?.(path, body);
@@ -11545,6 +11545,19 @@ test('terminal opened naming another shell adopts its id for input and close', a
   await buttonNamed(env.appEl, 'Close terminal').click();
   await settled();
   assert.deepEqual(env.calls.find(([path]) => path === 'api/terminal/close')[1], { machine: 'm', terminal: 't2' });
+});
+
+
+test('the terminal’s close confirmation sheet closes in the reader’s language', async (t) => {
+  const env = await terminalPage(t, { language: 'es-x-terminal-close' });
+  env.streams()[0].fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  await buttonNamed(env.root, 'Cerrar terminal…').click();
+  const sheet = classed(env.appEl, 'sheet')[0];
+  assert.equal(sheet.getAttribute('aria-label'), 'Cerrar terminal');
+  const close = classed(sheet, 'iconbtn')[0];
+  assert.equal(close.getAttribute('aria-label'), 'Cerrar');
+  assert.equal(buttonNamed(sheet, 'Close'), undefined, 'no English label is left on the sheet');
 });
 
 test('terminal input requests follow the order the keys were typed', async (t) => {

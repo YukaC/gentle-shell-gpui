@@ -6813,7 +6813,7 @@ export function terminalScreen(machineId) {
       h('p', { class: 'msg' }, ui('terminal_close_body', { name: name() })),
       h('div', { class: 'acts' }, h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('cancel')),
         h('button', { class: 'btn danger', type: 'button', onclick: close }, ui('terminal_close_confirm'))),
-    ]);
+    ], { closeLabel: ui('workspace_dismiss') });
   }
   function showPairing() {
     const allow = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
