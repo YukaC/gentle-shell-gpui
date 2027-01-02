@@ -1524,11 +1524,34 @@ fn read_agent_state_answer(
     }
 }
 
-/// The `get_state` a follower snapshot already asked: the tap that hears its
-/// answer and the agent's request id.
+/// The `get_state` a snapshot already asked: the tap that hears its answer
+/// and the agent's request id.
 struct SnapshotStateRead {
     records: async_channel::Receiver<Value>,
     asked: String,
+}
+
+/// Who asks the `get_state` whose answer remembers a waking session's
+/// conversation file (#2110): the wake, or the attach that wakes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StateRead {
+    /// The wake: the snapshot it asks for the clients that already follow it,
+    /// or a read of its own when none do.
+    Wake,
+    /// The attach that wakes it asks for its own snapshot right after: when
+    /// no client follows the session, that `get_state` answers instead, one
+    /// read.
+    Attach,
+}
+
+/// What the agent a session goes on with is, for whoever started it.
+struct Woken {
+    /// The generation its agent took the session as.
+    generation: u64,
+    /// Its conversation file is remembered from the `get_state` of the
+    /// caller's own snapshot, which only [`StateRead::Attach`] gets and only
+    /// when no client followed the session (#2110).
+    from_caller: bool,
 }
 
 /// What starting a session's agent takes.
@@ -2208,11 +2231,12 @@ impl Server {
     }
 
     /// Remember session `id`'s conversation file from the answer to the
-    /// `get_state` that its followers' snapshot already asked, on a thread of
-    /// its own; then ask context, as [`Self::remember_file_later`]. `records`
-    /// is the dedicated tap that hears the answer; it is dropped as soon as
-    /// the answer comes (or the read fails), so the next record prunes the
-    /// tap. Should its thread not start, the separate read is asked instead.
+    /// `get_state` that a snapshot already asked — the followers' on a wake,
+    /// or the attach's that woke it — on a thread of its own; then ask
+    /// context, as [`Self::remember_file_later`]. `records` is the dedicated
+    /// tap that hears the answer; it is dropped as soon as the answer comes
+    /// (or the read fails), so the next record prunes the tap. Should its
+    /// thread not start, the separate read is asked instead.
     fn remember_file_from_snapshot(
         self: &Arc<Self>,
         id: &str,
@@ -2227,10 +2251,10 @@ impl Server {
                 let Some(server) = server.upgrade() else {
                     return;
                 };
-                let Some(remembered) = read_agent_state_answer(&session, records, &asked) else {
-                    return;
-                };
-                server.remember_state(&session, remembered);
+                if let Some(remembered) = read_agent_state_answer(&session, records, &asked) {
+                    server.remember_state(&session, remembered);
+                }
+                // Whether it answered or not, as a read of its own.
                 server.ask_context(&session);
             });
         if let Err(error) = spawned {
@@ -3794,7 +3818,7 @@ impl Server {
                     answer_fits(found, &id, &answer)?;
                     serial
                 };
-                self.wake_locked(number, &session, None)
+                self.wake_locked(number, &session, None, StateRead::Wake)
                     .map_err(|refusal| refusal.reason)?;
                 let mut state = self.state.lock().unwrap();
                 state
@@ -4258,8 +4282,13 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
-        self.wake_locked(number, session, permissions::chosen_in(&command))
-            .map_err(|refusal| refusal.reason)?;
+        self.wake_locked(
+            number,
+            session,
+            permissions::chosen_in(&command),
+            StateRead::Wake,
+        )
+        .map_err(|refusal| refusal.reason)?;
         let asked = Asked {
             client: number,
             attachment: serial,
@@ -4383,12 +4412,18 @@ impl Server {
     /// ([`Self::wake_gate`]), so however many clients wake it at once, one
     /// agent starts, and no hibernate meets the start halfway. It starts in the
     /// session's permission mode, or in the one that is being `chosen`.
+    ///
+    /// `read` says who asks the `get_state` that remembers the file of the
+    /// agent it starts. It returns whether that answer is the caller's own
+    /// snapshot's, which only [`StateRead::Attach`] gets and only when this
+    /// call woke it with no client following the session.
     fn wake_locked(
         self: &Arc<Self>,
         number: u64,
         id: &str,
         chosen: Option<String>,
-    ) -> Result<(), Refusal> {
+        read: StateRead,
+    ) -> Result<bool, Refusal> {
         let (cwd, launch, agent, bot, resume, told) = {
             let mut state = self.state.lock().unwrap();
             let via = state.client(number).map(|client| client.via);
@@ -4400,7 +4435,7 @@ impl Server {
                 .awake();
             // Started while this waited for the lock.
             if awake {
-                return Ok(());
+                return Ok(false);
             }
             if let Some(refusal) = state.stopped_refusal(via, id) {
                 return Err(refusal);
@@ -4457,19 +4492,25 @@ impl Server {
             self.wait_for_the_mode(&mut state, id, &trial);
             trial
         };
-        if let Err(why) = self.go_on_with(id, &process, incoming, resume, agent, told.commands) {
-            self.state.lock().unwrap().refuse_waking(id, &why);
-            return Err(why.into());
-        }
+        let remembers =
+            match self.go_on_with(id, &process, incoming, resume, agent, told.commands, read) {
+                Ok(woken) => woken.from_caller,
+                Err(why) => {
+                    self.state.lock().unwrap().refuse_waking(id, &why);
+                    return Err(why.into());
+                }
+            };
         self.watch(id, trial);
         eprintln!("session {id}: woken");
-        Ok(())
+        Ok(remembers)
     }
 
     /// Session `id`, which has no agent now, goes on with `process`: `agent`,
     /// just started on the conversation `resume`. It is told `first` before
     /// anything else, and whoever is on the session follows it. The caller
-    /// holds the wake lock. The generation it is.
+    /// holds the wake lock. `read` says who asks the `get_state` that
+    /// remembers its conversation file.
+    #[allow(clippy::too_many_arguments)]
     fn go_on_with(
         self: &Arc<Self>,
         id: &str,
@@ -4478,7 +4519,8 @@ impl Server {
         resume: Option<String>,
         agent: Option<Agent>,
         first: Vec<Value>,
-    ) -> Result<u64, String> {
+        read: StateRead,
+    ) -> Result<Woken, String> {
         let mut state = self.state.lock().unwrap();
         let ending = state.ending;
         let Some(session) = state.session(id).filter(|_| !ending) else {
@@ -4588,12 +4630,19 @@ impl Server {
             engines::stop_and_wait(Some(process.clone()));
             return Err(why);
         }
-        match snapshot_state {
+        let from_caller = match snapshot_state {
             Some(SnapshotStateRead { records, asked }) => {
                 self.remember_file_from_snapshot(id, records, asked);
+                false
             }
-            None => self.remember_file_later(id, true),
-        }
+            // The attach that woke it asks for the snapshot whose `get_state`
+            // remembers it (#2110): no read of its own.
+            None if read == StateRead::Attach => true,
+            None => {
+                self.remember_file_later(id, true);
+                false
+            }
+        };
         // Their client never detached: it gets the new agent's snapshot, then
         // what it says, the waking request's answer included.
         for (number, serial, connection, pending, paging, gate, records) in following {
@@ -4640,7 +4689,10 @@ impl Server {
                 self.unforwarded(number, serial, id);
             }
         }
-        Ok(generation)
+        Ok(Woken {
+            generation,
+            from_caller,
+        })
     }
 
     /// Let go of attachment `serial` of client `number`, whose forwarder
@@ -6057,7 +6109,10 @@ impl Server {
         if let Some(client) = self.state.lock().unwrap().client(number) {
             client.held.remove(session);
         }
-        self.wake_locked(number, session, None)?;
+        // Its wake leaves the `get_state` that remembers its conversation
+        // file to the snapshot asked below, when nobody follows it yet
+        // (#2110).
+        let remembers = self.wake_locked(number, session, None, StateRead::Attach)?;
         let mut state = self.state.lock().unwrap();
         let change = state.session(session).and_then(|s| s.change.as_ref());
         let trying = change.is_some_and(Change::is_trying);
@@ -6073,6 +6128,11 @@ impl Server {
             ),
         };
         if trying && process.ended() {
+            // What it woke was never read: the retry asks, or a read of its
+            // own remembers it.
+            if remembers {
+                self.remember_file_later(session, true);
+            }
             return Ok(false);
         }
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
@@ -6081,14 +6141,33 @@ impl Server {
         }
         let (sink, records) = async_channel::bounded(BACKLOG);
         process.tap(sink);
+        // Installed before the relays so the tap hears the `get_state` answer
+        // that remembers the file of the session it woke (#2110).
+        let snapshot_state = remembers.then(|| {
+            let (sink, records) = async_channel::unbounded();
+            process.tap(sink);
+            records
+        });
         let asked = (|| {
             let messages = process.relay(json!({"type": "get_messages"}))?;
             anyhow::Ok((messages, process.relay(json!({"type": "get_state"}))?))
         })();
         let (messages, state_id) = match asked {
             Ok(asked) => asked,
-            Err(_) if trying => return Ok(false),
-            Err(err) => return Err(format!("{err:#}").into()),
+            Err(_) if trying => {
+                drop(snapshot_state);
+                if remembers {
+                    self.remember_file_later(session, true);
+                }
+                return Ok(false);
+            }
+            Err(err) => {
+                drop(snapshot_state);
+                if remembers {
+                    self.remember_file_later(session, true);
+                }
+                return Err(format!("{err:#}").into());
+            }
         };
         let serial = self.next();
         let pending = Pending::default();
@@ -6124,6 +6203,9 @@ impl Server {
             state.announce();
         }
         drop(state);
+        if let Some(records) = snapshot_state {
+            self.remember_file_from_snapshot(session, records, state_id.clone());
+        }
         let server = self.clone();
         std::thread::Builder::new()
             .name("forward".into())
@@ -8842,5 +8924,235 @@ mod tests {
         ] {
             assert!(Options::parse(&args(wrong)).is_err(), "{wrong:?}");
         }
+    }
+
+    const STAND_IN_DIR: &str = "GSS_TEST_STAND_IN_DIR";
+    const STAND_IN_TEST: &str = "host::tests::rpc_stand_in_child";
+
+    /// The stand-in agent of the tests that need a real process: this test
+    /// binary, asked for this test alone. It reads the server's commands as
+    /// JSONL on its stdin, appends every line it read to `commands.log` in
+    /// `STAND_IN_DIR` and answers each one with success — a `get_state`
+    /// naming `conversation.jsonl` there, or failing while its folder holds
+    /// `no-state`.
+    #[test]
+    fn rpc_stand_in_child() {
+        use std::io::Write as _;
+        let Some(dir) = std::env::var_os(STAND_IN_DIR) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let stdin = std::io::stdin();
+        let out = std::io::stdout();
+        let mut out = out.lock();
+        let mut line = String::new();
+        while matches!(stdin.read_line(&mut line), Ok(read) if read > 0) {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("commands.log"))
+                .and_then(|mut log| writeln!(log, "{}", line.trim_end()));
+            let command: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if let Some(id) = command["id"].as_str() {
+                let mut answer = json!({
+                    "type": "response",
+                    "id": id,
+                    "command": command["type"],
+                    "success": true,
+                    "data": {},
+                });
+                if command["type"] == "get_state" {
+                    if dir.join("no-state").exists() {
+                        answer["success"] = json!(false);
+                        answer["error"] = json!("no");
+                    } else {
+                        let file = dir.join("conversation.jsonl");
+                        answer["data"]["sessionFile"] = json!(file.display().to_string());
+                    }
+                }
+                // The harness writes on this same stdout: the leading blank
+                // line ends what it left open, so the record is a line of its
+                // own.
+                let _ = writeln!(out, "\n{answer}");
+                let _ = out.flush();
+            }
+            line.clear();
+        }
+    }
+
+    /// The stand-in agent of [`rpc_stand_in_child`] in a folder of its own in
+    /// the system temp one: its process, the records it sends and its folder.
+    fn stand_in(name: &str) -> (Arc<PiProcess>, async_channel::Receiver<Incoming>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gss-{name}-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let spec = LaunchSpec {
+            program: program.clone(),
+            args: vec!["--exact".into(), STAND_IN_TEST.into()],
+            cwd: dir.clone(),
+            env: vec![(STAND_IN_DIR.into(), dir.clone().into_os_string())],
+            launcher: program,
+            bundled: None,
+        };
+        let (process, incoming) = PiProcess::spawn(&spec).unwrap();
+        (process, incoming, dir)
+    }
+
+    /// Stop the stand-in of [`stand_in`] and wait for its folder to go: on
+    /// Windows a process holds its working folder open while it runs.
+    fn stops(process: &Arc<PiProcess>, incoming: async_channel::Receiver<Incoming>, dir: &Path) {
+        process.shutdown(Duration::from_secs(1));
+        drop(incoming);
+        let until = Instant::now() + Duration::from_secs(5);
+        while std::fs::remove_dir_all(dir).is_err() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A session that slept before this server started, as
+    /// [`Server::restore_hibernated`] brings it back: asleep, no agent.
+    fn asleep(server: &Arc<Server>, id: &str) {
+        server.restore_hibernated(
+            &Saved {
+                id: id.into(),
+                title: id.into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                agent: None,
+                bot_id: None,
+                hibernated: true,
+                asleep_since: None,
+                permissions: Permissions::default(),
+                profile: None,
+                interrupted: false,
+            },
+            PathBuf::new(),
+            None,
+        );
+    }
+
+    /// A snapshot whose `get_state` answer fails still asks the agent for its
+    /// context, as a read of its own does (#2110).
+    #[test]
+    fn a_failed_snapshot_state_read_still_asks_context() {
+        #[cfg(unix)]
+        let server = test_server("snapshot-ask", None);
+        #[cfg(not(unix))]
+        let server = test_server("snapshot-ask");
+        asleep(&server, "work");
+        let (process, incoming, dir) = stand_in("snapshot-ask");
+        {
+            let mut state = server.state.lock().unwrap();
+            state.session("work").unwrap().process = Some(process.clone());
+        }
+        let (sink, records) = async_channel::unbounded();
+        sink.try_send(json!(
+            {"type": "response", "id": "s1", "command": "get_state", "success": false, "error": "no"}
+        ))
+        .unwrap();
+        // Its agent ended, or what it said was the last of it.
+        drop(sink);
+        server.remember_file_from_snapshot("work", records, "s1".into());
+        let log = dir.join("commands.log");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let commands = std::fs::read_to_string(&log).unwrap_or_default();
+            if commands.contains("\"type\":\"get_session_stats\"") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "its context was never asked: {commands:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stops(&process, incoming, &dir);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
+    }
+
+    /// With no client following it, a wake asks the agent for its conversation
+    /// file itself and then for its context, as it always did (#2110).
+    #[test]
+    fn a_wake_of_its_own_asks_state_and_then_context() {
+        #[cfg(unix)]
+        let server = test_server("wake-read", None);
+        #[cfg(not(unix))]
+        let server = test_server("wake-read");
+        asleep(&server, "work");
+        let (process, incoming, dir) = stand_in("wake-read");
+        let following = incoming.clone();
+        let woken = server
+            .go_on_with(
+                "work",
+                &process,
+                following,
+                None,
+                None,
+                Vec::new(),
+                StateRead::Wake,
+            )
+            .unwrap();
+        assert!(!woken.from_caller, "the wake left its read to nobody");
+        let log = dir.join("commands.log");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let commands = loop {
+            let commands = std::fs::read_to_string(&log).unwrap_or_default();
+            if commands.contains("\"type\":\"get_session_stats\"") {
+                break commands;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "its context was never asked: {commands:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let read = commands.find("\"type\":\"get_state\"");
+        let context = commands.find("\"type\":\"get_session_stats\"");
+        assert!(
+            matches!((read, context), (Some(read), Some(context)) if read < context),
+            "its file was not read before its context: {commands:?}"
+        );
+        stops(&process, incoming, &dir);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
+    }
+
+    /// A wake an attach asked for leaves the `get_state` that remembers its
+    /// conversation file to that attach's snapshot: with nobody following the
+    /// session yet, it asks none of its own (#2110).
+    #[test]
+    fn a_wake_an_attach_asked_for_asks_no_state_of_its_own() {
+        #[cfg(unix)]
+        let server = test_server("attach-read", None);
+        #[cfg(not(unix))]
+        let server = test_server("attach-read");
+        asleep(&server, "work");
+        let (process, incoming, dir) = stand_in("attach-read");
+        let following = incoming.clone();
+        let woken = server
+            .go_on_with(
+                "work",
+                &process,
+                following,
+                None,
+                None,
+                Vec::new(),
+                StateRead::Attach,
+            )
+            .unwrap();
+        assert!(
+            woken.from_caller,
+            "the attach's snapshot was not left to answer"
+        );
+        // A read of its own would be asked at once.
+        std::thread::sleep(Duration::from_millis(500));
+        let commands = std::fs::read_to_string(dir.join("commands.log")).unwrap_or_default();
+        assert_eq!(
+            commands, "",
+            "the wake asked its agent something on its own: {commands:?}"
+        );
+        stops(&process, incoming, &dir);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
     }
 }

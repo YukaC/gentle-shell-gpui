@@ -17654,6 +17654,151 @@ fn a_wake_without_an_attached_client_still_learns_its_conversation_file() {
     assert_eq!(saved[0]["sessionFile"].as_str(), moved.to_str());
 }
 
+/// An attach that wakes an asleep session asks its agent for its conversation
+/// and state once: the snapshot's `get_state` answer also remembers the
+/// conversation file (#2110), as when a client already follows the wake.
+#[test]
+fn an_attach_to_an_asleep_session_asks_get_state_once_and_learns_its_file() {
+    let scratch = Scratch::new("onestateattach");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let moved = project.join("moved.jsonl");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    // Nobody follows it when it wakes: this attach wakes it, and the
+    // `get_state` of its snapshot is the one read.
+    client.send(&relay::detach(&session)).unwrap();
+    next(&client, "detached");
+    std::fs::write(project.join("file-name"), "moved").unwrap();
+    std::fs::write(project.join("log-commands"), "").unwrap();
+    client.send(&relay::attach(&session)).unwrap();
+    let snapshot = next(&client, "snapshot");
+    assert_eq!(
+        snapshot["state"]["sessionFile"],
+        moved.to_str().unwrap(),
+        "{snapshot}"
+    );
+    // The snapshot's answer came, so the agent read every `get_state` this
+    // wake asked: the context read comes after them.
+    let log = project.join("commands.log");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let commands = loop {
+        let commands = std::fs::read_to_string(&log).unwrap_or_default();
+        if commands.contains("\"type\":\"get_session_stats\"") {
+            break commands;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the woken agent was never asked for its context: {commands}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let before_context = commands
+        .split_once("\"type\":\"get_session_stats\"")
+        .map_or(commands.as_str(), |(before, _)| before);
+    let get_state = before_context
+        .lines()
+        .filter(|line| line.contains("\"type\":\"get_state\""))
+        .count();
+    assert_eq!(
+        get_state, 1,
+        "get_state asked {get_state} times: {commands}"
+    );
+    let asked = commands
+        .lines()
+        .filter(|line| line.contains("\"type\":\"get_state\""))
+        .count();
+    assert_eq!(asked, 1, "get_state asked {asked} times: {commands}");
+    // Its file was remembered from that same answer.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let listed = loop {
+        client.send(&json!({"type": "list"})).unwrap();
+        let listed = next(&client, "sessions");
+        if listed["sessions"][0]["sessionFile"].as_str() == moved.to_str() {
+            break listed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the list never said its conversation moved: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(listed["sessions"][0]["id"], session.as_str());
+    let saved: Value = serde_json::from_str(&saved_sessions(&scratch)).unwrap();
+    assert_eq!(saved[0]["sessionFile"].as_str(), moved.to_str());
+}
+
+/// A wake whose snapshot's `get_state` fails still asks the new agent for its
+/// context, as a read of its own does (#2110).
+#[test]
+fn a_wake_whose_snapshot_state_fails_still_asks_context() {
+    let scratch = Scratch::new("hib-unread-context");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    // Its new agent logs what it reads and answers `get_state` with a failure.
+    std::fs::write(cwd.join("log-commands"), "").unwrap();
+    std::fs::write(state_dir(&scratch).join("no-state"), b"").unwrap();
+
+    client
+        .send(&relay::request(
+            &session,
+            "p2",
+            json!({"type": "prompt", "message": "again"}),
+        ))
+        .unwrap();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        if message["type"] == "response" && message["id"] == "p2" {
+            break;
+        }
+    }
+    let log = cwd.join("commands.log");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let commands = std::fs::read_to_string(&log).unwrap_or_default();
+        if commands.contains("\"type\":\"get_session_stats\"") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the woken agent was never asked for its context: {commands}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A follower that detaches before the new agent answers its snapshot's
 /// `get_state` does not keep the session from learning its conversation file
 /// (#2110).
