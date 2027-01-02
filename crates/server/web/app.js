@@ -6079,10 +6079,19 @@ export function conversation(machineId, sessionId) {
       if (!prev) return thread.dropped || 0;
       const old = prev.items || [];
       const items = thread.items || [];
-      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      const same = (a, b) => {
+        if (a === b) return true;
+        if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+        if (Array.isArray(a) !== Array.isArray(b)) return false;
+        if (Array.isArray(a)) return a.length === b.length && a.every((item, n) => same(item, b[n]));
+        const keys = Object.keys(a);
+        return keys.length === Object.keys(b).length
+          && keys.every((k) => Object.prototype.hasOwnProperty.call(b, k) && same(a[k], b[k]));
+      };
       for (let from = 0; from < old.length; from += 1) {
-        if (old.length - from > items.length) break;
-        if (old.slice(from).every((item, n) => same(item, items[n]))) return at + from;
+        const rest = old.slice(from);
+        if (rest.length > items.length) continue;
+        if (rest.every((item, n) => same(item, items[n]))) return at + from;
       }
       return at + old.length; // nothing of the former window is left
     };

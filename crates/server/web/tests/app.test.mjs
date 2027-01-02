@@ -10675,6 +10675,58 @@ test('a thread whose window slides keeps each row’s place, so what was opened 
   assert.equal(lines()[0].getAttribute('data-key'), kept, 'the row it opened keeps its key');
 });
 
+test('a thread whose window shrinks keeps each remaining row’s place, so what was opened stays opened', async (t) => {
+  const tool = (path) => ({ kind: 'tool', name: 'read', args: JSON.stringify({ path }), running: false, isError: false, output: 'one line' });
+  let version = 1;
+  let items = [tool('a.rs'), tool('b.rs'), tool('c.rs')];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes([], {
+    thread: (params) => answer({ ok: true, success: true, data: { id: 'a0', version, dropped: 0, truncated: true,
+      items: params.sinceVersion === version ? [] : items } }),
+  }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  const lines = () => ofClass(ofClass(sheetBodyOf(env), 'thread')[0], 'tool').map((row) => byTag(row, 'BUTTON')[0]);
+  const open = () => lines().map((el) => el.getAttribute('aria-expanded'));
+  await lines()[1].click();
+  assert.deepEqual(open(), ['false', 'true', 'false']);
+  const kept = lines()[1].getAttribute('data-key');
+  version = 2;
+  items = items.slice(1); // fewer items than before
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  assert.deepEqual(lines().map((el) => textOf(el).match(/[a-c]\.rs/)[0]), ['b.rs', 'c.rs'], 'the window shrank');
+  assert.deepEqual(open(), ['true', 'false'], 'what was opened stays opened');
+  assert.equal(lines()[0].getAttribute('data-key'), kept, 'the row it opened keeps its key');
+});
+
+test('a thread read with its keys in another order keeps each row’s place', async (t) => {
+  const tool = (path) => ({ kind: 'tool', name: 'read', args: JSON.stringify({ path }), running: false, isError: false, output: 'one line' });
+  const reordered = (item) => Object.fromEntries(Object.entries(item).reverse());
+  let version = 1;
+  let items = [tool('a.rs'), tool('b.rs')];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes([], {
+    thread: (params) => answer({ ok: true, success: true, data: { id: 'a0', version, dropped: 0, truncated: true,
+      items: params.sinceVersion === version ? [] : items } }),
+  }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  const lines = () => ofClass(ofClass(sheetBodyOf(env), 'thread')[0], 'tool').map((row) => byTag(row, 'BUTTON')[0]);
+  await lines()[0].click();
+  const kept = lines()[0].getAttribute('data-key');
+  version = 2;
+  items = items.map(reordered);
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  assert.equal(lines()[0].getAttribute('aria-expanded'), 'true', 'what was opened stays opened');
+  assert.equal(lines()[0].getAttribute('data-key'), kept, 'the row keeps its key');
+});
+
 // `pi_rpc::extensions`: the widget of the agents of `run_agent`.
 const runAgentsSay = (...agents) => ({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'gentle-run-agents',
   ...(agents.length && { widgetLines: ['{}', JSON.stringify({ kind: 'event', event: 'agents_update', data: { agents: agents.map(([id, status]) => ({ id, agent: 'reviewer', status, lastStep: status })) } })] }) });
