@@ -11327,10 +11327,15 @@ test('Machines shows the selected computer battery only when the host reports on
   sources[0].fire('machines', [studio([], { battery: { level: 85, charging: true } })]);
   await settled();
   assert.match(textOf(root), /85% · Charging/);
+  sources[0].fire('machines', [studio([], { battery: { level: 100, charging: false } })]);
+  await settled();
+  assert.match(textOf(root), /100% · Full/);
   sources[0].fire('machines', [studio([])]);
   await settled();
   assert.doesNotMatch(textOf(root), /% · /);
   assert.equal(app.batteryText(studio([], { battery: { level: 99, charging: true } })), '99% · Charging');
+  assert.equal(app.batteryText(studio([], { battery: { level: 100, charging: false } })), '100% · Full');
+  assert.equal(app.batteryText(studio([], { battery: { level: 84, charging: false } })), '84% · On battery');
   assert.equal(app.batteryText(studio([], { battery: null })), '');
 });
 
@@ -11346,6 +11351,9 @@ test('the machine chip shows the selected machine battery and hides it when abse
   app.state.machines = [studio([session], { name: 'vps', host: false, battery: { level: 22, charging: false } })];
   env.view.machines();
   assert.equal(textOf(chip), 'vps · 22% · On battery');
+  app.state.machines = [studio([session], { name: 'vps', host: false, battery: { level: 100, charging: false } })];
+  env.view.machines();
+  assert.equal(textOf(chip), 'vps · 100% · Full');
 });
 
 // The terminal screen of a phone that already has terminal access, its page and

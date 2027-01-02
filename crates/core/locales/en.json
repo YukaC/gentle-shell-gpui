@@ -2966,6 +2966,7 @@
   "phone.ui.profiles_unreadable": "Gentle Shell there can’t read its profiles file (profiles.json).",
   "phone.ui.profiles_lost_apply": "The answer was lost, so it isn’t known whether this session uses “{profile}”. Nothing was tried again.",
   "phone.ui.battery_charging": "{level}% · Charging",
+  "phone.ui.battery_full": "{level}% · Full",
   "phone.ui.battery_on": "{level}% · On battery",
   "phone.ui.terminal_title": "Terminal · {name}",
   "phone.ui.terminal_open_on": "Open a terminal on {name}",

@@ -6402,7 +6402,8 @@ function machineStatus(machine) {
 export function batteryText(machine) {
   const battery = machine?.battery;
   if (!battery || !Number.isInteger(battery.level) || battery.level < 0 || battery.level > 100 || typeof battery.charging !== 'boolean') return '';
-  return ui(battery.charging ? 'battery_charging' : 'battery_on', { level: battery.level });
+  const state = battery.charging ? 'battery_charging' : battery.level === 100 ? 'battery_full' : 'battery_on';
+  return ui(state, { level: battery.level });
 }
 
 function sessionCounts(machine) {
