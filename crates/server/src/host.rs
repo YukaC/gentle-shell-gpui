@@ -2123,16 +2123,22 @@ impl Server {
     }
 
     /// Ask session `id`'s agent for its conversation file, on a thread of
-    /// its own, and save it when it changed.
-    fn remember_file_later(self: &Arc<Self>, id: &str) {
+    /// its own, and save it when it changed. `starting`: its agent has just
+    /// been started (spawned, restarted or woken), so its `get_state` is
+    /// waited for as long as the process runs: an agent starting on a slow
+    /// machine answers later than [`FILE_DEADLINE`].
+    fn remember_file_later(self: &Arc<Self>, id: &str, starting: bool) {
         let server = Arc::downgrade(self);
         let id = id.to_string();
         let _ = std::thread::Builder::new()
             .name("session-file".into())
             .spawn(move || {
                 if let Some(server) = server.upgrade() {
-                    server.remember_file(&id);
+                    // Before the file read, which may wait for the process:
+                    // a starting agent that never answers `get_state` is
+                    // still asked for its stats.
                     server.ask_context(&id);
+                    server.remember_file(&id, starting);
                 }
             });
     }
@@ -2147,11 +2153,12 @@ impl Server {
         }
     }
 
-    /// [`Self::remember_file_later`], waiting for the answer here.
-    fn remember_file(self: &Arc<Self>, id: &str) {
+    /// [`Self::remember_file_later`], waiting for the answer here, `starting`
+    /// as there.
+    fn remember_file(self: &Arc<Self>, id: &str, starting: bool) {
         let Some(AgentState {
             file, name, data, ..
-        }) = self.read_agent_state(id)
+        }) = self.read_agent_state(id, starting)
         else {
             return;
         };
@@ -2199,12 +2206,20 @@ impl Server {
 
     /// Ask about the agent's conversation and busy flags without changing
     /// or saving anything. Absent when there is no agent or no answer.
-    fn read_agent_state(&self, id: &str) -> Option<AgentState> {
+    /// `starting`: its agent has just been started and is waited for until it
+    /// answers or its process ends, instead of [`FILE_DEADLINE`].
+    fn read_agent_state(&self, id: &str, starting: bool) -> Option<AgentState> {
         let process = {
             let mut state = self.state.lock().unwrap();
             state.session(id)?.process.clone()
         }?;
-        match process.request_blocking(json!({"type": "get_state"}), FILE_DEADLINE) {
+        let asked = json!({"type": "get_state"});
+        let read = if starting {
+            process.request_blocking_until_ended(asked)
+        } else {
+            process.request_blocking(asked, FILE_DEADLINE)
+        };
+        match read {
             Ok(response) => Some(AgentState {
                 file: response.data["sessionFile"].as_str().map(str::to_string),
                 name: response.data["sessionName"].as_str().map(str::to_string),
@@ -2842,7 +2857,7 @@ impl Server {
         // All at once: one that doesn't answer holds up no other.
         std::thread::scope(|scope| {
             for id in &ids {
-                scope.spawn(|| self.remember_file(id));
+                scope.spawn(|| self.remember_file(id, false));
             }
         });
         let write = |saved: &[Saved]| {
@@ -4478,7 +4493,7 @@ impl Server {
             engines::stop_and_wait(Some(process.clone()));
             return Err(why);
         }
-        self.remember_file_later(id);
+        self.remember_file_later(id, true);
         // Their client never detached: it gets the new agent's snapshot, then
         // what it says, the waking request's answer included.
         for (number, serial, connection, pending, paging, gate, records) in following {
@@ -4722,7 +4737,7 @@ impl Server {
         // is never slept on, since resuming a stale one would bring back the
         // wrong conversation.
         let probe_started = Instant::now();
-        let now = match self.read_agent_state(id) {
+        let now = match self.read_agent_state(id, false) {
             Some(remembered) => remembered,
             None => {
                 // The RPC helper reports errors without a typed timeout;
@@ -5355,7 +5370,7 @@ impl Server {
             self.sleeps_again(&id, 0, &why);
             return Err(why);
         }
-        self.remember_file_later(&id);
+        self.remember_file_later(&id, true);
         if let Some(trial) = trial {
             self.watch(&id, trial);
         }
@@ -5427,7 +5442,7 @@ impl Server {
         };
         let now = if as_it_is.is_some() && awake() {
             Some(
-                self.read_agent_state(id)
+                self.read_agent_state(id, false)
                     .ok_or("could not read the session's conversation; it was not restarted")?,
             )
         } else {
@@ -5599,7 +5614,7 @@ impl Server {
                 self.sleeps_again(id, generation, &why);
                 return Err(why);
             }
-            self.remember_file_later(id);
+            self.remember_file_later(id, true);
         }
         if let Some(trial) = trial {
             self.watch(id, trial);
@@ -5624,7 +5639,7 @@ impl Server {
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         if std::mem::take(&mut session.unasked) {
-                            self.remember_file_later(id);
+                            self.remember_file_later(id, false);
                         }
                         if !request.method.is_dialog() {
                             let allows =
@@ -5715,7 +5730,7 @@ impl Server {
                                 }
                                 // A run may have started its conversation
                                 // file, or another one (`/new`, `/resume`).
-                                self.remember_file_later(id);
+                                self.remember_file_later(id, false);
                             }
                             // The agent has no use for that answer any more.
                             Some("extension_ui_response") => {
@@ -6453,7 +6468,7 @@ impl Forwarder {
         if let Some(server) = self.server.upgrade()
             && !server.knows_file(&self.session, file)
         {
-            server.remember_file(&self.session);
+            server.remember_file(&self.session, false);
         }
     }
 
@@ -6537,7 +6552,7 @@ impl Forwarder {
                         state.touched(&self.session);
                     }
                     if left {
-                        server.remember_file_later(&self.session);
+                        server.remember_file_later(&self.session, false);
                     }
                     if let Some(Chosen { order, model, .. }) = before {
                         drop(state);
@@ -6785,6 +6800,107 @@ mod tests {
         drop(send);
         server.follow(id, 0, &incoming);
         server
+    }
+
+    /// A starting agent that never answers `get_state` is still asked for its
+    /// context stats: the wait for its conversation file runs on its own
+    /// thread and nothing is held behind it (#2127).
+    #[test]
+    fn a_starting_agents_stats_are_asked_even_when_its_state_is_never_answered() {
+        const CHILD: &str =
+            "host::tests::a_starting_agents_stats_are_asked_even_when_its_state_is_never_answered";
+        const LOG: &str = "GSS_TEST_STATS_CHILD_LOG";
+        if let Some(log) = std::env::var_os(LOG) {
+            // A stand-in agent: it logs every command by its type and never
+            // answers `get_state`.
+            use std::io::{BufRead as _, Write as _};
+            let log = PathBuf::from(log);
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                let Ok(command) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(kind) = command["type"].as_str() else {
+                    continue;
+                };
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .unwrap();
+                writeln!(file, "{kind}").unwrap();
+            }
+            return;
+        }
+        #[cfg(unix)]
+        let server = test_server("start-stats", None);
+        #[cfg(not(unix))]
+        let server = test_server("start-stats");
+        let dir = server.paths.dir.clone();
+        let cwd = dir.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let log = dir.join("agent-commands.log");
+        let program = std::env::current_exe().unwrap();
+        let spec = pi_rpc::LaunchSpec {
+            program: program.clone(),
+            args: vec!["--exact".into(), CHILD.into()],
+            cwd,
+            env: vec![(LOG.into(), log.clone().into_os_string())],
+            launcher: program,
+            bundled: None,
+        };
+        let (process, incoming) = PiProcess::spawn(&spec).unwrap();
+        server.restore_hibernated(
+            &Saved {
+                id: "work".into(),
+                title: "work".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                agent: None,
+                bot_id: None,
+                hibernated: true,
+                asleep_since: None,
+                permissions: Permissions::default(),
+                profile: None,
+                interrupted: false,
+            },
+            PathBuf::new(),
+            None,
+        );
+        server
+            .state
+            .lock()
+            .unwrap()
+            .session("work")
+            .unwrap()
+            .process = Some(process.clone());
+        server.remember_file_later("work", true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let logged = loop {
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            let has = |kind: &str| logged.lines().any(|line| line == kind);
+            if (has("get_session_stats") && has("get_state")) || Instant::now() >= deadline {
+                break logged;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Let go of the stand-in and of the thread waiting for it.
+        engines::stop_and_wait(Some(process.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&server) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(incoming);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            logged.lines().any(|line| line == "get_session_stats"),
+            "the starting agent was never asked for its stats: {logged:?}"
+        );
+        assert!(
+            logged.lines().any(|line| line == "get_state"),
+            "the starting agent's conversation file was never asked for: {logged:?}"
+        );
     }
 
     #[test]
