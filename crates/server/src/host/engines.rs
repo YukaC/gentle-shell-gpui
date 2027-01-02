@@ -660,7 +660,7 @@ impl Server {
             change.and_then(|change| Some(change.held.first()?.client))
         };
         if let Some(client) = waker
-            && let Err(refusal) = self.wake_locked(client, id, None)
+            && let Err(refusal) = self.wake_locked(client, id, None, StateRead::Wake)
         {
             let mut state = self.state.lock().unwrap();
             let held = state.let_go(id);
@@ -704,7 +704,7 @@ impl Server {
             return Ok(Some(engine));
         };
         let now = self
-            .read_agent_state(id)
+            .read_agent_state(id, false)
             .ok_or("could not read the session's conversation; its model was not changed")?;
         if now.refusal().is_some() {
             return Ok(None);
@@ -820,9 +820,17 @@ impl Server {
         // It isn't known which start it is yet.
         let mut trial = Trial::new(0, &process, told.mode);
         self.takes_the_place(id, true);
-        let started = self.go_on_with(id, &process, incoming, resume, engine.agent, first);
+        let started = self.go_on_with(
+            id,
+            &process,
+            incoming,
+            resume,
+            engine.agent,
+            first,
+            StateRead::Wake,
+        );
         self.takes_the_place(id, false);
-        trial.generation = started?;
+        trial.generation = started?.generation;
         if let Some(profile) = profile.filter(|_| engine.agent.is_none()) {
             self.tell_profile(id, &process, &profile, start_limit());
         }
