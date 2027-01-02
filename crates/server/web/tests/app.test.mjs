@@ -11506,6 +11506,39 @@ test('terminal stream reopens naming its shell, so a reconnect attaches to the s
   assert.doesNotMatch(ofClass(env.root, 'term-out')[0].textContent, /stale/, 'the closed stream is ignored');
 });
 
+test('terminal stream whose opened has no id is kept: no reopen loop', async (t) => {
+  const env = await terminalPage(t);
+  const first = env.streams()[0];
+  first.fire('opened', { machine: 'm' });
+  await settled();
+  assert.equal(env.streams().length, 1, 'no second stream without a shell id to name');
+  assert.equal(first.readyState, 1, 'the first stream stays open');
+  assert.equal(ofClass(env.root, 'term-in')[0].disabled, false, 'the page still works');
+  first.fire('opened', { machine: 'm', terminal: '' });
+  await settled();
+  assert.equal(env.streams().length, 1, 'an empty id does not reopen either');
+  assert.equal(first.readyState, 1);
+});
+
+test('terminal opened naming another shell adopts its id for input and close', async (t) => {
+  const env = await terminalPage(t, { route: (path) => (path.startsWith('api/terminals') ? answer({ terminals: [{ terminal: 't1', cwd: '/work' }] }) : undefined) });
+  await byTag(env.root, 'BUTTON').find((b) => b.getAttribute('data-key') === 'shell-t1').click();
+  await settled();
+  const stream = env.streams().at(-1);
+  assert.match(stream.url, /terminal=t1/);
+  stream.fire('opened', { machine: 'm', terminal: 't2' });
+  await settled();
+  const field = ofClass(env.root, 'term-in')[0];
+  field.value = 'ls';
+  await field.fire('input');
+  await settled();
+  assert.deepEqual(env.calls.find(([path]) => path === 'api/terminal/input')[1], { machine: 'm', terminal: 't2', data: btoa('ls') });
+  await buttonNamed(env.root, 'Close terminal…').click();
+  await buttonNamed(env.appEl, 'Close terminal').click();
+  await settled();
+  assert.deepEqual(env.calls.find(([path]) => path === 'api/terminal/close')[1], { machine: 'm', terminal: 't2' });
+});
+
 test('terminal input requests follow the order the keys were typed', async (t) => {
   let release;
   const held = new Promise((resolve) => { release = resolve; });
@@ -11541,6 +11574,28 @@ test('terminal output decodes a character split across two records', async (t) =
   const output = ofClass(env.root, 'term-out')[0];
   assert.equal(output.textContent, '\u00f1');
   assert.doesNotMatch(output.textContent, /\ufffd/);
+});
+
+test('terminal input waits for a composition to end before sending its diff', async (t) => {
+  const env = await terminalPage(t);
+  env.streams()[0].fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  const field = ofClass(env.root, 'term-in')[0];
+  field.value = 'k';
+  await field.fire('input', { isComposing: true });
+  field.value = 'ka';
+  await field.fire('input', { isComposing: true });
+  await settled();
+  assert.deepEqual(env.inputs(), [], 'no romanization is sent while composing');
+  field.value = 'か';
+  await field.fire('compositionend');
+  await settled();
+  const utf8 = (text) => [...new TextEncoder().encode(text)].map((b) => String.fromCharCode(b)).join('');
+  assert.deepEqual(env.inputs(), [utf8('か')], 'the composed text is sent when it ends');
+  field.value = 'かn';
+  await field.fire('input', { isComposing: false });
+  await settled();
+  assert.deepEqual(env.inputs(), [utf8('か'), 'n'], 'later typing sends only what changed since');
 });
 
 test('terminal input ignores keys while an input method is composing', async (t) => {

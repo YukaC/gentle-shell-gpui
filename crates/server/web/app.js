@@ -6602,6 +6602,7 @@ export function terminalScreen(machineId) {
   let left = false;
   let stream = null;
   let terminalId = null;
+  let reopened = false;
   let poll = null;
   let ctrl = false;
   let last = '';
@@ -6652,11 +6653,11 @@ export function terminalScreen(machineId) {
     keyButton('→', '\x1b[C'),
     keyButton('←', '\x1b[D'),
   );
-  input.addEventListener('input', () => {
+  // What changed, measured from both ends of the line: the phone may select
+  // and edit in the middle, where comparing lengths sends nothing or the
+  // wrong text.
+  function sendDiff() {
     const value = input.value;
-    // What changed, measured from both ends of the line: the phone may select
-    // and edit in the middle, where comparing lengths sends nothing or the
-    // wrong text.
     let prefix = 0;
     const shorter = Math.min(value.length, last.length);
     while (prefix < shorter && value[prefix] === last[prefix]) prefix++;
@@ -6670,7 +6671,14 @@ export function terminalScreen(machineId) {
       send(String.fromCharCode(added.toUpperCase().charCodeAt(0) - 64));
     } else send('\x7f'.repeat(removed) + added);
     last = value;
+  }
+  input.addEventListener('input', (event) => {
+    // An input method is still composing: its romanization is not the text
+    // the user meant to send. The diff goes out when composition ends.
+    if (event.isComposing) return;
+    sendDiff();
   });
+  input.addEventListener('compositionend', sendDiff);
   input.addEventListener('keydown', (event) => {
     // An input method owns the keys while it composes: this Enter ends the
     // composition, not the line.
@@ -6695,7 +6703,8 @@ export function terminalScreen(machineId) {
     status.textContent = text;
   }
   function listen() {
-    const url = `api/terminal?machine=${encodeURIComponent(machineId)}&rows=24&cols=80${terminalId ? `&terminal=${encodeURIComponent(terminalId)}` : ''}`;
+    const asked = terminalId;
+    const url = `api/terminal?machine=${encodeURIComponent(machineId)}&rows=24&cols=80${asked ? `&terminal=${encodeURIComponent(asked)}` : ''}`;
     const source = new EventSource(url);
     stream = source;
     const mine = () => !left && stream === source;
@@ -6710,11 +6719,18 @@ export function terminalScreen(machineId) {
       closeButton.hidden = false;
       status.textContent = ui('terminal_connected', { name: name() });
       input.focus?.();
-      if (!terminalId) {
-        terminalId = data.terminal;
+      const openedId = typeof data.terminal === 'string' ? data.terminal : '';
+      // A new shell had no id to ask for, and an attach can be answered with a
+      // different live shell: adopt the one the server reports, so input and
+      // close target the real shell.
+      if (openedId) terminalId = openedId;
+      if (!reopened && openedId && openedId !== asked) {
         // The browser reconnects a dropped EventSource with the URL it was
-        // given. Naming the shell now makes that reconnect attach to it,
-        // instead of opening a second shell and orphaning this one.
+        // given. Reopen once, naming the shell, so that reconnect attaches to
+        // it instead of opening a second shell and orphaning this one. Without
+        // a usable id from the host, keep this stream: reopening would loop,
+        // so the connection simply goes without that protection.
+        reopened = true;
         source.close();
         listen();
       }
@@ -6743,6 +6759,7 @@ export function terminalScreen(machineId) {
   function openTerminal(terminal) {
     reset();
     terminalId = terminal || null;
+    reopened = false;
     shells.hidden = true;
     output.hidden = false;
     output.textContent = '';
